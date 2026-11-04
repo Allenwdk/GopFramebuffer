@@ -20,3 +20,9 @@ Display traces obtain physical addresses from prepared direct-display slots. Val
 ## Uke 24A446 integration (2026-11-03)
 
 The requested-scanout initialization correction and upstream fence/cancellation lifecycle are included in the user-accepted uke GPU baseline (kernel CRC `90B6BC701210D9DB`). Boot, icon/widget loading and Settings/Dock transitions are reported working after the corresponding Metal library fix. No isolated display-throughput or long-run timing result is inferred.
+
+A pending direct scanout retry on the same validated queue head checks fence progress before repeating surface validation and scanout preparation. A completed fence is followed by the original checks before scanout. In diagnostic mode 2 the latch trace records the final status, including a timeout.
+
+When the platform delivers a CP fence IRQ, direct scanout can recheck the waiting fence on its work loop. The notification alone cannot release a frame. The timer remains as a fallback.
+
+The hard IRQ queues a coalesced callout at the default timer's priority. The callout takes the display work-loop gate for a fence recheck. The 200 µs timer remains until a recheck actually runs from the IRQ path, then changes to a 500 µs fallback.

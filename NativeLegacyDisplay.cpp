@@ -11,6 +11,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <kern/thread_call.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -150,6 +152,25 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
 }
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
+// The hard IRQ queues one coalesced callout. The callout enters the display
+// gate in thread context. The spin lock protects the registered owner.
+static IOSimpleLock *gFenceIrqLock=nullptr;
+static thread_call_t gFenceIrqCall=nullptr;
+static NativeLegacyDisplay *gFenceIrqOwner=nullptr;
+static bool gFenceIrqWaiting=false;
+extern "C" {volatile uint32_t native_legacy_fence_irq_stats[5];}
+extern "C" void native_legacy_gpu_fence_irq(void) {
+    // IRQ seen, callout submissions, IRQ retries, timer retries, gated entries.
+    __atomic_store_n(&native_legacy_fence_irq_stats[0],1,__ATOMIC_RELAXED);
+    IOSimpleLock *lock=__atomic_load_n(&gFenceIrqLock,__ATOMIC_ACQUIRE);
+    if(!lock)return;
+    const auto state=IOSimpleLockLockDisableInterrupt(lock);
+    if(gFenceIrqWaiting) {
+        __atomic_fetch_add(&native_legacy_fence_irq_stats[1],1,__ATOMIC_RELAXED);
+        thread_call_enter(gFenceIrqCall);
+    }
+    IOSimpleLockUnlockEnableInterrupt(lock,state);
+}
 extern "C" void native_legacy_direct_snapshot(void);
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
@@ -167,7 +188,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(auto entry: validated)if(entry==request)return true;
         return false;
     }
-    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;traceRequestIds[i]=0;}}
+    void removeValidated(const OriginalLegacySwapRequest *request) {
+        if(fenceFor==request) {
+            // The already armed timer can still inspect the next queue head.
+            setFenceIrqWait(false);fenceFor=nullptr;
+        }
+        for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;traceRequestIds[i]=0;}
+    }
     uint64_t traceRequestIds[8];
     uint64_t traceNextRequest=0;
     uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}
@@ -263,7 +290,70 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t fenceSince=0;
     bool fenceCaptured=false,fenceSlow=false;
     IOTimerEventSource *fenceTimer=nullptr;
-    bool directOn=false,directBoot=true;
+    IOWorkLoop *fenceIrqLoop=nullptr;
+    static void deliverFenceIrq(thread_call_param_t,thread_call_param_t) {
+        IOSimpleLock *lock=__atomic_load_n(&gFenceIrqLock,__ATOMIC_ACQUIRE);
+        const auto state=IOSimpleLockLockDisableInterrupt(lock);
+        NativeLegacyDisplay *display=gFenceIrqWaiting?gFenceIrqOwner:nullptr;
+        IOWorkLoop *loop=display?display->fenceIrqLoop:nullptr;
+        if(display){display->retain();loop->retain();}
+        IOSimpleLockUnlockEnableInterrupt(lock,state);
+        if(!display)return;
+        loop->runAction([](OSObject *owner,void *expected,void *,void *,void *)->IOReturn {
+            auto *display=static_cast<NativeLegacyDisplay *>(owner);
+            __atomic_fetch_add(&native_legacy_fence_irq_stats[4],1,__ATOMIC_RELAXED);
+            if(display->fenceIrqLoop==expected)display->fenceTick(true);
+            return kIOReturnSuccess;
+        },display,loop);
+        loop->release();display->release();
+    }
+    void startFenceIrq(IOWorkLoop *loop) {
+        IOSimpleLock *lock=__atomic_load_n(&gFenceIrqLock,__ATOMIC_ACQUIRE);
+        if(!lock) {
+            IOSimpleLock *newLock=IOSimpleLockAlloc();
+            if(!newLock)return;
+            if(__atomic_compare_exchange_n(&gFenceIrqLock,&lock,newLock,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+                lock=newLock;
+            else IOSimpleLockFree(newLock);
+        }
+        thread_call_t call=thread_call_allocate_with_options(&NativeLegacyDisplay::deliverFenceIrq,nullptr,
+            THREAD_CALL_PRIORITY_KERNEL_HIGH,THREAD_CALL_OPTIONS_ONCE);
+        if(!call)return;
+        const auto state=IOSimpleLockLockDisableInterrupt(lock);
+        if(!gFenceIrqOwner) {
+            if(!gFenceIrqCall){gFenceIrqCall=call;call=nullptr;}
+            retain();loop->retain();
+            fenceIrqLoop=loop;gFenceIrqOwner=this;
+        }
+        IOSimpleLockUnlockEnableInterrupt(lock,state);
+        if(call)thread_call_free(call);
+    }
+    void stopFenceIrq() {
+        IOWorkLoop *loop=fenceIrqLoop;
+        if(!loop)return;
+        loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+            auto *display=static_cast<NativeLegacyDisplay *>(owner);
+            IOSimpleLock *lock=__atomic_load_n(&gFenceIrqLock,__ATOMIC_ACQUIRE);
+            const auto state=IOSimpleLockLockDisableInterrupt(lock);
+            gFenceIrqWaiting=false;gFenceIrqOwner=nullptr;display->fenceIrqLoop=nullptr;
+            IOSimpleLockUnlockEnableInterrupt(lock,state);
+            return kIOReturnSuccess;
+        },this);
+        loop->release();release();
+    }
+    void setFenceIrqWait(bool waiting) {
+        if(!fenceIrqLoop)return;
+        IOSimpleLock *lock=__atomic_load_n(&gFenceIrqLock,__ATOMIC_ACQUIRE);
+        const auto state=IOSimpleLockLockDisableInterrupt(lock);
+        gFenceIrqWaiting=waiting;
+        IOSimpleLockUnlockEnableInterrupt(lock,state);
+    }
+    void clearFenceWait() {
+        setFenceIrqWait(false);
+        fenceFor=nullptr;fenceSince=0;
+        if(fenceTimer)fenceTimer->cancelTimeout();
+    }
+    bool directOn=false,directBoot=true,latchTraceFinalOnly=false;
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
     void startDirect() {
         unsigned mode=0;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof(mode));
@@ -281,7 +371,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+        unsigned diag=0;PE_parse_boot_argn("sheng-diag",&diag,sizeof(diag));
+        latchTraceFinalOnly=diag==2;
         directOn=true;gDirectDisplay=this;
+        startFenceIrq(loop);
     }
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
     // visible width) so the picture shows what the panel shows.
@@ -333,18 +426,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
     }
-    // A provider's failed query is not completion. Poll without blocking the display work loop;
-    // a slow GPU leaves the previous frame on screen until completion or family cancellation.
+    // A provider's failed query is not completion. Retry on a fence IRQ or
+    // timer without blocking the display work loop.
     bool traceGpuComplete=false;
     bool gpuWrote(const OriginalLegacySwapRequest *request) {
         traceGpuComplete=false;
         if(fenceFor!=request) {
             fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+            setFenceIrqWait(true);
         }
         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
         // Preserve the CPU-only backend when no GPU fence interface is linked.
         if(!&native_adreno_fences_detail && !&native_adreno_fences) {
-            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;
+            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);
+            clearFenceWait();return true;
         }
         const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
             (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
@@ -362,7 +457,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(us>native_legacy_direct[11])native_legacy_direct[11]=us;
                 if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;
             }
-            fenceFor=nullptr;return true;
+            clearFenceWait();return true;
         }
         if(!fenceSince) {fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
@@ -372,17 +467,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             fenceSlow=true;
         }
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
-        fenceTimer->setTimeoutUS(200);
+        // Only a delivered retry qualifies the longer fallback.
+        const bool irqLive=fenceIrqLoop && __atomic_load_n(&native_legacy_fence_irq_stats[2],__ATOMIC_RELAXED);
+        fenceTimer->setTimeoutUS(irqLive?500:200);
         return false;
     }
-    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
-    void fenceTick() {transferred=false;kickSwapQueue();}
+    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick(false);}
+    void fenceTick(bool irq) {
+        // A queued wake can outlive cancellation or race the other wake
+        // source. Only a waiting fence may release the transfer gate.
+        if(!fenceSince || !transferred || latchRequest || gpuRequest || (irq && !fenceFor))return;
+        __atomic_fetch_add(&native_legacy_fence_irq_stats[irq?2:3],1,__ATOMIC_RELAXED);
+        transferred=false;kickSwapQueue();
+        if(!transferred)clearFenceWait();
+    }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
     void latchTick() {
         if(!latchRequest)return;
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);
-        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);
-        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}
+        const uint32_t flush=mdp[kCtlFlush/4];
+        const bool waiting=(flush&0x3) && ns<50000000ull;
+        if(!latchTraceFinalOnly || !waiting)
+            gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+        if(waiting){latchTimer->setTimeoutUS(500);return;}
         if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;
         const uint32_t us=uint32_t(ns/1000);
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
@@ -453,9 +560,9 @@ public:
     }
     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
-        stopVsync();
+        stopFenceIrq();stopVsync();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
-        directToBoot();latchRequest=nullptr;pendingSlot=-1;
+        directToBoot();latchRequest=nullptr;fenceFor=nullptr;fenceSince=0;pendingSlot=-1;
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
         directOn=false;
@@ -579,6 +686,10 @@ public:
         if(transferred){stat(2);return;}
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request)){stat(4);return;}
+        // A retry of the same validated direct swap only needs fence progress
+        // while it is pending. Recheck the surface and scanout after it signals.
+        const bool fenceRetry=directOn && !gpuBypass && !latchRequest && fenceFor==request && fenceSince;
+        if(fenceRetry && !gpuWrote(request)) {transferred=true;return;}
         // This bounded first-frame transfer preserves the original queue's
         // resource ownership. Separately gated retirement follows the copy;
         // neither path signals a hardware fence, announces a vblank or
@@ -638,7 +749,7 @@ public:
         const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));
         if(directOn && !half && !gpuBypass && latchRequest)stat(5);
         if(directOn && !half && !gpuBypass && !latchRequest) {
-            if(!gpuWrote(request)) {transferred=true;return;}
+            if(!fenceRetry && !gpuWrote(request)) {transferred=true;return;}
             const int slot=directSlot(surface,memory);
             if(slot>=0) {
                 native_legacy_swap_stage(1);
@@ -778,8 +889,8 @@ public:
     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
     bool cancelSwapsAfterTimeout() override {
         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
-        if(fenceTimer)fenceTimer->cancelTimeout();
-        fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+        clearFenceWait();
+        fenceTarget=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         for(auto &entry: validated)entry=nullptr;
         gpuRequest=nullptr;gpuRetired=false;transferred=false;
         return true;
