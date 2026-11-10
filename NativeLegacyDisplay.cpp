@@ -46,7 +46,6 @@ extern "C" void native_legacy_swap_validation_observed(bool,unsigned,const void 
 extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);
 extern "C" bool native_legacy_prepare_scanout(void);
 extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
-extern "C" void native_backlight_scanout_committed(bool) __attribute__((weak_import));
 extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
 extern "C" void native_legacy_retirement_observed(IOService *);
 // GPU hand-off (boot-arg fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
@@ -544,7 +543,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         if (blank) printf("UKE DISP blank: latch_us=%u committed=%u\n", us, (unsigned)latched);
-        if (latched && &native_backlight_scanout_committed) native_backlight_scanout_committed(blank);
         finishTransfer(request,!blank);
     }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
@@ -782,7 +780,6 @@ public:
                 latchTimer->setTimeoutUS(500);
                 return;
             }
-            if (&native_backlight_scanout_committed) native_backlight_scanout_committed(true);
             finishTransfer(request);
             return;
         }
@@ -871,7 +868,6 @@ public:
             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-            if (&native_backlight_scanout_committed) native_backlight_scanout_committed(false);
             finishTransfer(request);
             return;
         }
@@ -913,7 +909,6 @@ public:
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
         OSSafeReleaseNULL(source);transferred=true;countFormat(8);
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-        if (&native_backlight_scanout_committed) native_backlight_scanout_committed(false);
         finishTransfer(request);
     }
     // The GPU client reported its copy (status 0) or lost it. Success retires the swap like a finished copy; anything else uses the CPU copy.
@@ -921,7 +916,6 @@ public:
         const OriginalLegacySwapRequest *request=gpuRequest;
         if(!request)return;
         gpuRequest=nullptr;
-        if (status == 0 && &native_backlight_scanout_committed) native_backlight_scanout_committed(false);
         if(gpuRetired) {
             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
             // (the next one takes the CPU copy).
