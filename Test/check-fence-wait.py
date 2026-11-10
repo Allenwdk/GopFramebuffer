@@ -10,7 +10,8 @@ import tempfile
 source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'NativeLegacyDisplay.cpp'
 text = source.read_text()
 methods = []
-for start, end in [('    bool gpuWrote(', '    static void fenceFired('),
+for start, end in [('    void clearFenceWait(', '    bool directOn='),
+                   ('    bool gpuWrote(', '    static void fenceFired('),
                    ('    bool cancelSwapsAfterTimeout()', '\n#endif')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', ''))
@@ -24,6 +25,7 @@ static uint64_t clockNow=1000000;
 static uint64_t mach_absolute_time() { return clockNow; }
 static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *out) { *out=time; }
 static uint32_t native_legacy_direct[14];
+static uint32_t native_legacy_fence_irq_stats[5];
 static uint64_t native_legacy_swap_timeouts;
 static bool queryKnown;
 static uint32_t querySubmitted,queryRetired,queryReason;
@@ -54,6 +56,9 @@ struct Display {
     bool fenceCaptured=false,fenceSlow=false,traceGpuComplete=false,gpuRetired=false,transferred=false;
     Timer timer;
     Timer *fenceTimer=&timer;
+    const Timer *fenceIrqLoop=nullptr;
+    bool irqWaiting=false;
+    void setFenceIrqWait(bool waiting) {irqWaiting=waiting;}
     unsigned waits=0,passed=0;
     uint64_t traceId(const OriginalLegacySwapRequest *) {return 1;}
     void stat(unsigned) {}
@@ -92,6 +97,10 @@ int main() {
     query(false,0,0,1);clockNow+=250000000;
     assert(!d.gpuWrote(&a) && native_legacy_direct[12]==slow+1 && d.fenceTarget==120);
     query(true,130,120);assert(d.gpuWrote(&a) && d.traceGpuComplete);
+    d.fenceIrqLoop=&d.timer;native_legacy_fence_irq_stats[2]=1;
+    query(true,131,130);assert(!d.gpuWrote(&a) && d.timer.delay==500);
+    query(true,132,131);assert(d.gpuWrote(&a));
+    d.fenceIrqLoop=nullptr;native_legacy_fence_irq_stats[2]=0;
 
     // A new head discards the previous head's target and elapsed time.
     query(true,140,139);assert(!d.gpuWrote(&a));
