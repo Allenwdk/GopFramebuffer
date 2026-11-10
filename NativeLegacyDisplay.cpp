@@ -10,6 +10,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/thread_call.h>
 #include <IOKit/IOLocks.h>
@@ -21,6 +22,11 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/OSKextLib.h>
+#include <kern/thread.h>
+#endif
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *,uint32_t,uint32_t);
@@ -43,14 +49,14 @@ extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
 extern "C" void native_backlight_scanout_committed(bool) __attribute__((weak_import));
 extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
 extern "C" void native_legacy_retirement_observed(IOService *);
-// GPU hand-off (boot-arg sheng-fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
+// GPU hand-off (boot-arg fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
 // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
 // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
 extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
 // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
 extern "C" {volatile uint32_t native_legacy_surfaces[14];}
-// Direct scanout (sheng-dpu-scanout=2): the display's two pipes fetch the compositor's surface through the display bank's window
+// Direct scanout (dpu-scanout=2): the display's two pipes fetch the compositor's surface through the display bank's window
 // (NativeUfs native_ufs_dpu_map). [0] flips, [1] surfaces mapped, [2] map failures, [3] latches that took over 50 ms, [4] longest latch (us),
 // [5] latch total (us, for the mean), [6] surfaces let go, [7] swaps that fell back to the copy, [8] flips back to the boot memory,
 // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
@@ -66,7 +72,15 @@ extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __
 // validated head, [5] direct flips refused for a latch in flight, [6] fence waits begun, [7] swaps that took the copy path, [8] blank frames,
 // [9] flips, [10] latches, [11] retires, [12] validation to flip over 100 ms, [13] the longest (us), [14] their total (us), [15] most swaps
 // validated and not yet retired.
+extern "C" {volatile uint64_t native_legacy_center_half[2];}
 extern "C" {volatile uint64_t (*native_legacy_ring)[2]=nullptr;volatile uint32_t native_legacy_ring_cap=0;volatile uint32_t native_legacy_ring_count;volatile uint64_t native_legacy_snap[64][2];volatile uint32_t native_legacy_snap_count;volatile uint32_t native_legacy_swapstat[16];}
+// What the compositor presents and where each frame goes: swaps accepted with [0] plain 'BGRA', [1] one-plane compressed '&BGA', [2] half-float
+// 'RGhA'; [3] swaps refused for the surface's format and [4] that format (the last one); frames [5] the display pipes fetch themselves (8-bit
+// only), handed to the GPU client as [6] 8-bit and [7] half float, converted by the CPU as [8] 8-bit and [9] half float. A render server
+// that takes the device for a virtual machine draws half float (QuartzCore's IOMFBDisplay::framebuffer_pixel_format), which the display pipes
+// cannot fetch: every such frame costs one more full-screen pass.
+extern "C" {volatile uint32_t native_legacy_formats[10];}
+static inline void countFormat(unsigned index) {native_legacy_formats[index]=native_legacy_formats[index]+1;}
 extern "C" uint32_t native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
@@ -92,16 +106,16 @@ extern "C" void native_legacy_gpu_fallback_observed(int status);
 extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_failures;}
 // Swaps the family gave up on after waiting 5 s for them (cancelSwapsAfterTimeout).
 extern "C" {volatile uint64_t native_legacy_swap_timeouts;}
-// Display refresh tick (boot-arg sheng-vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)
+// Display refresh tick (boot-arg vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)
 // through native_legacy_vsync_notify, the unchanged original sender, but only a platform subclass calls it from the panel's vblank and
 // that subclass is not part of this port: without it the render server never saw a vsync. The GOP scanout has no vblank interrupt, so a
 // work-loop timer stands in for it while at least one client has vsync notifications enabled. Events: 0 armed, 1 sent, 2 idle (no client),
 // 3 late (deadline passed, cadence restarted), 4 started, 5 refresh properties reported at that rate.
 extern "C" void native_legacy_vsync_notify(void *display,uint64_t timestamp,uint64_t continuousTime,uint64_t interval);
 // The panel's refresh rate in Hz for the tick and the refresh properties below (0: none, the render server's own 1/60 s). By default
-// boot-arg sheng-vsync; a platform may answer otherwise (its display device's mode).
+// boot-arg vsync; a platform may answer otherwise (its display device's mode).
 extern "C" __attribute__((weak)) unsigned native_legacy_refresh_hz(void) {
-    unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));return hz;
+    unsigned hz=0;PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;
 }
 // The unchanged original setDisplayRefreshProperties: publishes IOMFBDisplayRefresh from slot 301 (getRefreshAttributes below).
 extern "C" bool native_legacy_set_refresh_properties(void *display);
@@ -123,7 +137,7 @@ static uint8_t *halfTable() {
     if(table)return table;
     uint8_t *made=static_cast<uint8_t *>(IOMalloc(32768));
     if(!made)return nullptr;
-    unsigned mode=1;PE_parse_boot_argn("sheng-fb-half",&mode,sizeof(mode));
+    unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
     const uint16_t *thresholds=mode==2?native_half::kEncoded:native_half::kLinear;
     unsigned code=0;
     for(unsigned bits=0;bits<32768;++bits) {
@@ -151,6 +165,28 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
     }
     return true;
 }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+// macOS: the family's swap-info sender (swap_info_notify_dispatch_gated, bound by the build) and this kernel's own async result
+// sender (protected in IOUserClient.h).
+extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
+IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
+    __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
+// macOS reads the display's modes from its timing and color elements (CoreDisplay, WindowServer): IOAVFamily's constructors, bound
+// by the build (IOAVVideoTimingElement::withData, ::setColorElements, IOAVVideoColorElement::withCapabilities). The enumerations
+// are passed as their integer values.
+extern "C" OSObject *native_legacy_ioav_timing(const void *data,uint32_t standardType,uint32_t timingStandard);
+extern "C" void native_legacy_ioav_timing_colors(OSObject *timing,OSArray *colors);
+// IOMobileFramebufferLegacy::hotPlug_notify(unsigned long long) (macOS): the digital out state IOMobileFramebufferGetDigitalOutState answers.
+extern "C" void native_legacy_hotplug_notify(void *display,uint64_t state);
+// The request fields validateSwap reads (rectangles, layer masks, options, dimensions, surfaces), for the rejection report of the board probe.
+extern "C" const unsigned native_legacy_request_layout[6]={kRequestRect0,kRequestRect1,kRequestMasks,kRequestOptions,kRequestDims,kRequestSurfaces};
+extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t depth,uint32_t encoding,uint32_t range,uint32_t eotf,
+    uint32_t colorimetry,bool,const OSDictionary *,const OSDictionary *,const OSDictionary *,const OSSet *);
+// IOAVElement: its ID (u64) and score (u32); the byte after the score marks an invalid score (IOAVElement::init clears the ID,
+// copyProperties reads all three, hasValidScore tests the byte, 26C5035r).
+static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
+static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
+#endif
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
 // The hard IRQ queues one coalesced callout. The callout enters the display
@@ -256,13 +292,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t gpuTraceRequest=0;
     uint64_t gpuLength=0;
     bool gpuBypass=false;
-    // The swap of the frame the GPU client is copying already retired (boot-arg sheng-early-retire, default 1). Retiring the offered
+    // The swap of the frame the GPU client is copying already retired (boot-arg early-retire, default 1). Retiring the offered
     // swap releases the frame shown before it, whose copy has finished (transferred held this one back); the offered frame itself stays
     // in use until the next swap retires, so the compositor never writes a frame the GPU is still reading.
     bool gpuRetired=false;
-    // How a half-float surface is encoded (boot-arg sheng-fb-half=2: values already sRGB-encoded), as the GPU client converts it.
+    // How a half-float surface is encoded (boot-arg fb-half=2: values already sRGB-encoded), as the GPU client converts it.
     static uint32_t halfOfferFormat() {
-        unsigned mode=1;PE_parse_boot_argn("sheng-fb-half",&mode,sizeof(mode));
+        unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
         return mode==2?NGP_RGBA16F_ENCODED:NGP_RGBA16F_LINEAR;
     }
     // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the
@@ -357,7 +393,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool directOn=false,directBoot=true,latchTraceFinalOnly=false;
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
     void startDirect() {
-        unsigned mode=0;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof(mode));
+        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
@@ -653,22 +689,22 @@ public:
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
+        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
         unsigned hz=native_legacy_refresh_hz();
         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}
     // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
-    // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With sheng-vsync=<Hz> it reports the panel's
+    // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
     // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.
-    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to sheng-vsync Hz range. The panel has no
-    // variable refresh, so sheng-vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
+    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. The panel has no
+    // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
         unsigned hz=native_legacy_refresh_hz();
         if(hz<=60 || hz>240)return true;
-        unsigned locked=0;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));
+        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
         const uint64_t interval=(1ull<<32)/hz;
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
         words[0]=interval;words[1]=machTime;
@@ -772,6 +808,20 @@ public:
         }
         noteSurface(surface,memory);
         const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));
+        if(half) {
+            // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+            // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+            static uint32_t tick;
+            if((tick++&31)==0) {
+                uint16_t pixel[4]={};
+                IOMemoryDescriptor *descriptor=OSDynamicCast(IOMemoryDescriptor,memory);
+                const uint64_t offset=(uint64_t)(height/2)*sourceStride+(uint64_t)(width/2)*8;
+                if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {
+                    native_legacy_center_half[0]=(uint64_t)pixel[0]|(uint64_t)pixel[1]<<16|(uint64_t)pixel[2]<<32|(uint64_t)pixel[3]<<48;
+                    native_legacy_center_half[1]=native_legacy_center_half[1]+1;
+                }
+            }
+        }
         if(directOn && !half && !gpuBypass && latchRequest)stat(5);
         if(directOn && !half && !gpuBypass && !latchRequest) {
             if(!fenceRetry && !gpuWrote(request)) {transferred=true;return;}
@@ -779,7 +829,7 @@ public:
             if(slot>=0) {
                 native_legacy_swap_stage(1);
                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
-                native_legacy_direct[0]=native_legacy_direct[0]+1;
+                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
@@ -791,13 +841,13 @@ public:
         stat(7);note(7,-1,request);
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
-            native_legacy_swap_stage(1);
+            native_legacy_swap_stage(1);countFormat(half?7:6);
             shadowValid=false;gpuRequest=request;gpuTraceRequest=traceId(request);gpuLength=length;transferred=true;
             // The compositor renders the next frame only after this swap retires, so retiring at the end of the copy serialized render and
             // copy (int-243: about 4.4 ms render then about 3 ms copy per frame). Retire now: the presenter holds its own reference to this
             // frame's memory, the previous frame's copy has finished (transferred held this one back), and the next swap still waits for
             // the copy because transferred stays set until finishGpuSwap.
-            unsigned early=1;PE_parse_boot_argn("sheng-early-retire",&early,sizeof(early));
+            unsigned early=1;PE_parse_boot_argn("early-retire",&early,sizeof(early));
             if(early==1 && retireSwap(request,true)) {
                 gpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
             }
@@ -819,7 +869,7 @@ public:
             }
             __asm__ volatile("dsb sy" ::: "memory");
             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
-            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;
+            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
             if (&native_backlight_scanout_committed) native_backlight_scanout_committed(false);
             finishTransfer(request);
@@ -838,11 +888,11 @@ public:
         {
             // Store only what changed since the previous frame (the scanout memory is slow device memory).
             uint64_t need=(uint64_t)width*height*4;
-            // Differential copy is opt-in (sheng-fb-diff=1): on hardware it reads the whole source every frame and was not faster
+            // Differential copy is opt-in (fb-diff=1): on hardware it reads the whole source every frame and was not faster
             // than the plain copy (143-285 ms per swap either way), and the first boots with it were followed by an unresponsive
             // lock screen that disappeared with the plain copy (int-005).
             static int diffOff=-1;
-            if(diffOff<0){unsigned v=0;PE_parse_boot_argn("sheng-fb-diff",&v,sizeof v);diffOff=(v!=1);}
+            if(diffOff<0){unsigned v=0;PE_parse_boot_argn("fb-diff",&v,sizeof v);diffOff=(v!=1);}
             if(!diffOff && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
             if(!diffOff && shadow && shadowBytes>=need)
                 stored=native_legacy_copy_diff(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
@@ -861,7 +911,7 @@ public:
         }
         __asm__ volatile("dsb sy" ::: "memory");
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
-        OSSafeReleaseNULL(source);transferred=true;
+        OSSafeReleaseNULL(source);transferred=true;countFormat(8);
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         if (&native_backlight_scanout_committed) native_backlight_scanout_committed(false);
         finishTransfer(request);
@@ -921,15 +971,84 @@ public:
         fenceTarget=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         for(auto &entry: validated)entry=nullptr;
         gpuRequest=nullptr;gpuRetired=false;transferred=false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
+        // true. The virtual-machine display answers false, as a display with no timing generator does.
+        return false;
+#else
         return true;
+#endif
     }
 #endif
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    // macOS: the family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
+    // that asked for it (swap_info_notify_dispatch_gated, which calls doSwapInfoNotify per request) unless notifications are held,
+    // then the held ones go first. Layout and words as the virtual-machine display fills them: swap ID, then the family's swap time,
+    // 0, and the swap's two completion words.
+    struct SwapInfo {uint32_t swapID,pad;uint64_t words[5];};
+    static_assert(sizeof(SwapInfo)==48,"IOMobileFramebufferLegacy::SwapInfoBlob");
+    static constexpr unsigned kSwapInfoRing=6;
+    SwapInfo swapInfo[kSwapInfoRing];   // no initializers: IOKit objects are allocated zeroed (see validatedAt)
+    unsigned swapInfoRead,swapInfoWrite;
+    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *,uint32_t) override {
+        auto self=reinterpret_cast<unsigned char *>(this);
+        const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));
+        uint32_t dropped=0;
+        if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);
+        if(!swap || dropped)return kIOReturnUnsupported;
+        SwapInfo &info=swapInfo[swapInfoWrite];
+        info={};info.swapID=swapID;
+        memcpy(&info.words[0],self+kLegacySwapInfoTime,8);
+        memcpy(&info.words[2],swap+kRequestSwapInfoA,8);
+        uint32_t second=0;memcpy(&second,swap+kRequestSwapInfoB,4);info.words[3]=second;
+        uint16_t held=0;memcpy(&held,self+kLegacySwapInfoHeld,2);
+        if(held){swapInfoWrite=(swapInfoWrite+1)%kSwapInfoRing;return kIOReturnSuccess;}
+        for(;swapInfoRead!=swapInfoWrite;swapInfoRead=(swapInfoRead+1)%kSwapInfoRing)native_legacy_swap_info_dispatch(this,&swapInfo[swapInfoRead]);
+        native_legacy_swap_info_dispatch(this,&info);
+        return kIOReturnSuccess;
+    }
+    // The client's async result: the mask, the swap ID and each word the mask asks for (word 1 is the time since its previous
+    // notification), as 64-bit values or, with mask bit 31, 32-bit halves; at most 12 values.
+    IOReturn doSwapInfoNotify(void *request,const void *blob) override {
+        auto r=static_cast<unsigned char *>(request);
+        auto info=static_cast<const SwapInfo *>(blob);
+        uint32_t mask=0;memcpy(&mask,r+kNotifyMask,4);
+        uint64_t last=0;memcpy(&last,r+kNotifyLastTime,8);
+        io_user_reference_t args[12]={mask,info->swapID};
+        unsigned count=2;
+        for(unsigned word=0;word<5;++word) {
+            if(!(mask>>word&1))continue;
+            const uint64_t value=word==1?info->words[0]-last:info->words[word];
+            const unsigned need=mask>>31?2:1;
+            if(count+need>12){IOLog("IOMFB Packer put: ran out of space\n");continue;}
+            if(need==2){args[count++]=uint32_t(value);args[count++]=value>>32;}
+            else args[count++]=value;
+        }
+        memcpy(r+kNotifyLastTime,&info->words[0],8);
+        return nativeSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncReference),kIOReturnSuccess,args,count,
+                                     kIOUserNotifyOptionCanDrop);
+    }
+    // Swap info notifications (type 3) keep their word mask in the request; the display has no other notification type.
+    IOReturn setNotifyTagMaskGated(uint32_t type,void *request,uint32_t mask) override {
+        if(type!=3)return kIOReturnBadArgument;
+        memcpy(static_cast<unsigned char *>(request)+kNotifyMask,&mask,4);return kIOReturnSuccess;
+    }
+    // No factory calibration, frame-info trace or CRC on a GOP scanout.
+    IOReturn factoryPortal(void *,task_t) override {return kIOReturnUnsupported;}
+    IOReturn executeFactoryConfigurations() override {return kIOReturnUnsupported;}
+    IOReturn setFrameInfoNotificationState(void *,bool) override {return kIOReturnSuccess;}
+    IOReturn notifyCrcReady(uint32_t) override {return kIOReturnSuccess;}
+#else
     IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
         // The original completion helper passes null optional outputs and
         // ignores this IOReturn. GOP exposes no hardware completion telemetry.
         if(count)*count=0;
         return kIOReturnUnsupported;
     }
+#endif
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    bool consoleReleased=false;
+#endif
     bool validateSwap(const OriginalLegacySwapRequest *request) override {
         // Qualified original request fields are packed; use memcpy for each
         // access. Accept only one full-frame, untransformed, nonplanar BGRA
@@ -956,13 +1075,16 @@ public:
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
                     // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
                     // which the request's rectangles already name as the whole display, is copied.
+                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
                     if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
-                       nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) &&
+                       nativeScanoutFormat(format,planes) &&
                        memory && memory->metaCast("IOMemoryDescriptor") &&
                        native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
                            native_legacy_surface_allocation(surface),memory->getLength())) {
                         reason=0;accepted=true;
+                        countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
                     } else {
+                        if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
                         native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),
                             native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),
                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);
@@ -980,7 +1102,14 @@ public:
                 reason=5;accepted=true;
             }
         }
-        if(accepted){addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+        if(accepted){
+            // The OS's compositor now owns the panel: the kernel console stops drawing into the framebuffer and stays on the serial
+            // console, as IOFramebuffer does when the window server takes a Mac's display over. With vc-text=1 (text console on the
+            // boot framebuffer), console lines kept landing over the compositor's frames (macOS run35).
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+            if(!consoleReleased){consoleReleased=true;PE_initialize_console(nullptr,kPEDisableScreen);}
+#endif
+            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
         else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
@@ -1031,10 +1160,214 @@ public:
                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
                 if(valid)valid=installDefaultSurface(width,height);
 #endif
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\n");
+                if(valid)publishDisplayContainer(width,height);
+                // The panel is always connected: reported plugged in, as Apple's virtual-machine display does in start_hardware. While the
+                // state stays unplugged, WindowServer keeps this display disabled and composites a virtual main display (macOS-DroidVM).
+                if(valid)native_legacy_hotplug_notify(this,1);
+#endif
             }
         }
         OSSafeReleaseNULL(mapping);return valid;
     }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    static bool putNumber(OSDictionary *d,const char *key,uint64_t value,unsigned bits=32) {
+        OSNumber *n=OSNumber::withNumber(value,bits);bool ok=n && d->setObject(key,n);OSSafeReleaseNULL(n);return ok;
+    }
+    static bool putString(OSDictionary *d,const char *key,const char *value) {
+        OSString *v=OSString::withCString(value);bool ok=v && d->setObject(key,v);OSSafeReleaseNULL(v);return ok;
+    }
+    static OSDictionary *point(uint32_t x,uint32_t y) {
+        OSDictionary *d=OSDictionary::withCapacity(3);
+        if(d && (!putNumber(d,"X",x) || !putNumber(d,"Y",y)))OSSafeReleaseNULL(d);
+        return d;
+    }
+    static bool putPoint(OSDictionary *d,const char *key,uint32_t x,uint32_t y) {
+        OSDictionary *v=point(x,y);bool ok=v && d->setObject(key,v);OSSafeReleaseNULL(v);return ok;
+    }
+    // The display as macOS reads it: one timing element and one color element, the display attributes, the transport and the
+    // source and scaling limits, as the virtual-machine display (AppleParavirtDisplay) publishes them for its single mode.
+    // What is measured: the active size is the GOP mode this backend scans out, the refresh rate is the rate of its own refresh
+    // tick (vsync=, 60 by default). What is derived: the blanking, from the CVT reduced-blanking rule for that size (a GOP display
+    // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
+    // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
+    bool publishDisplayAttributes(uint32_t width,uint32_t height) {
+        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
+        uint8_t timingData[80]={};
+        uint32_t hTotal=width+160,vTotal=height+23;
+        auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
+        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
+        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
+        word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
+        OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
+        OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
+        OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
+        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
+        bool done=false;
+        do {
+            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
+               !colors || !timings || !timingColors)break;
+            auto ident=[](OSObject *element,uint64_t id){
+                auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
+                memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);
+            };
+            ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
+            if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
+            native_legacy_ioav_timing_colors(timing,timingColors);
+            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
+               !putString(product,"ProductName","UniXNU Display"))break;
+            if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
+               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
+            if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) || !attributes->setObject("ProductAttributes",product) ||
+               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||
+               !attributes->setObject("DefaultWhitePoint",white) || !attributes->setObject("SupportsStandby",kOSBooleanTrue) ||
+               !putNumber(attributes,"ContinuousFrequencySupport",3) ||
+               !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
+               !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
+            uint32_t pitch=0;
+            if(getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
+                // Dot pitch in dots per inch; image size in centimetres.
+                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||
+                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
+            }
+            if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
+            if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
+               !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
+               !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
+            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
+            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
+                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+        } while(false);
+        OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
+        OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
+        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
+        return done;
+    }
+    // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
+    // a digitizer's kUSBContainerID string as a UUID and finds the display whose CoreDisplay container ID equals it
+    // (CGXDisplayDeviceWithContainerID). CoreDisplay reads that ID (IODisplayCreateInfoDictionary, "ContainerID") from the IODisplayEDID of
+    // the first IODisplay at or below the display's service: the Container ID data block (tag 0x29, revision 0, 16 bytes) of a
+    // DisplayID extension (tag 0x70). So a display object of the original IOGraphicsFamily class, never started or registered (no
+    // IOGraphics display behavior), sits below this framebuffer with a 256-byte EDID: a base block describing the scanned-out mode
+    // (the same derived timing as the timing element) and that extension. The touch screen (ShengHidInput) publishes the same UUID.
+    static void containerID(uint8_t uuid[16]) {
+        // FNV-1a of /chosen/unique-chip-id, then of the label; name-based (version 5 bits), RFC 4122 variant. The touch device makes it the
+        // same way (NativeHidInput.cpp); without a chip id both use the label alone.
+        uint64_t seed=0;
+        if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {
+            OSData *id=OSDynamicCast(OSData,chosen->getProperty("unique-chip-id"));
+            if(id && id->getLength()>=sizeof(seed))memcpy(&seed,id->getBytesNoCopy(),sizeof(seed));
+            chosen->release();
+        }
+        static const char label[]="builtin-display-container";
+        uint64_t h=0xcbf29ce484222325ull;
+        for(unsigned i=0;i<8;++i)h=(h^((seed>>(8*i))&0xff))*0x100000001b3ull;
+        for(unsigned half=0;half<2;++half) {
+            for(const char *c=label;*c;++c)h=(h^(uint8_t)*c)*0x100000001b3ull;
+            h=(h^half)*0x100000001b3ull;
+            for(unsigned i=0;i<8;++i)uuid[half*8+i]=(uint8_t)(h>>(8*i));
+        }
+        uuid[6]=(uint8_t)((uuid[6]&0x0f)|0x50);uuid[8]=(uint8_t)((uuid[8]&0x3f)|0x80);
+    }
+    void publishDisplayContainer(uint32_t width,uint32_t height) {
+        uint8_t edid[256]={};
+        static const uint8_t header[8]={0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
+        memcpy(edid,header,8);
+        edid[8]=0x55;edid[9]=0xd8;            // manufacturer "UNX", as the display attributes' ManufacturerID
+        edid[10]=0x01;                         // product 1
+        edid[17]=2026-1990;edid[18]=1;edid[19]=4;   // EDID 1.4
+        edid[20]=0xa0;                         // digital, 8 bits per color
+        uint32_t pitch=0;
+        uint32_t widthMm=0,heightMm=0;
+        if(getDotPitch(&pitch)==kIOReturnSuccess && pitch){widthMm=(uint32_t)(width*254ULL/pitch/10);heightMm=(uint32_t)(height*254ULL/pitch/10);}
+        edid[21]=(uint8_t)((widthMm+5)/10>255?255:(widthMm+5)/10);edid[22]=(uint8_t)((heightMm+5)/10>255?255:(heightMm+5)/10);
+        edid[23]=120;                          // gamma 2.2
+        edid[24]=0x02;                         // RGB 4:4:4; the preferred timing is the native mode
+        static const uint8_t srgb[10]={0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54};
+        memcpy(edid+25,srgb,10);
+        for(unsigned i=38;i<54;++i)edid[i]=0x01;   // no standard timings
+        // Detailed timing: the derived reduced-blanking timing of publishDisplayAttributes (blanking 160 x 23, sync 32 x 6, front 48 x 3).
+        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
+        const uint32_t hBlank=160,vBlank=23,hFront=48,hSync=32,vFront=3,vSync=6;
+        uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;
+        uint8_t *d=edid+54;
+        d[0]=(uint8_t)clock;d[1]=(uint8_t)(clock>>8);
+        d[2]=(uint8_t)width;d[3]=(uint8_t)hBlank;d[4]=(uint8_t)(((width>>8)&0xf)<<4|((hBlank>>8)&0xf));
+        d[5]=(uint8_t)height;d[6]=(uint8_t)vBlank;d[7]=(uint8_t)(((height>>8)&0xf)<<4|((vBlank>>8)&0xf));
+        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));d[11]=0;
+        d[12]=(uint8_t)widthMm;d[13]=(uint8_t)heightMm;d[14]=(uint8_t)(((widthMm>>8)&0xf)<<4|((heightMm>>8)&0xf));
+        d[17]=0x1a;                            // digital separate sync, h- v+ (CVT reduced blanking)
+        static const uint8_t name[18]={0,0,0,0xfc,0,'U','n','i','X','N','U','\n',' ',' ',' ',' ',' ',' '};
+        memcpy(edid+72,name,18);
+        for(unsigned at=90;at<126;at+=18)edid[at+3]=0x10;   // dummy descriptors
+        edid[126]=1;
+        uint8_t *x=edid+128;
+        x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks
+        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);
+        unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));
+        for(unsigned block=0;block<2;++block) {
+            unsigned total=0;for(unsigned i=0;i<127;++i)total+=edid[block*128+i];edid[block*128+127]=(uint8_t)(0x100-(total&0xff));
+        }
+        // The display's UUID, read by QuartzCore's IOMFB display (IOMobileFramebufferCopyProperty "IOMFBUUID", a string) before it makes
+        // one up. WindowServer ties a touch screen to the display whose UUID is the digitizer's "displayUUID" property
+        // (WSHIDDisplayEventListener::handle_digitizer_added; macOS run41: "no usable displayUUID property; treating as no digitizer
+        // added"), so the framebuffer gives the one the touch device publishes: the container UUID.
+        {
+            uint8_t u[16];containerID(u);char text[37];
+            snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],
+                     u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+            setProperty("IOMFBUUID",text);
+        }
+        OSData *data=OSData::withBytes(edid,sizeof(edid));
+        if(!data)return;
+        setProperty("NativeDisplayEDID",data);   // kept for the worker below, which attaches the display object
+        data->release();
+        retain();
+        thread_t thread=nullptr;
+        if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+        else release();
+    }
+    // The IODisplay class is IOGraphicsFamily's, loaded here if nothing has loaded it yet (outside the framebuffer's start).
+    static void attachDisplayObject(void *context,wait_result_t) {
+        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
+        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
+        IOService *display=OSDynamicCast(IOService,object);
+        OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
+        bool attached=false;
+        if(display && edid && display->init()) {
+            const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
+            display->setProperty("IODisplayEDID",edid);
+            display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);
+            display->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|bytes[11]<<8),32);
+            display->setName("NativeDisplay");
+            attached=display->attach(self);
+        }
+        IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
+        OSSafeReleaseNULL(object);
+        self->release();
+        thread_terminate(current_thread());
+    }
+    // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
+    // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
+    // above; the active size stays the GOP mode the backend scans out.
+    uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
+    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+        return kIOReturnSuccess;
+    }
+    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
+    // No gamma hardware: the scanout is the surface as given. The family's get_gamma_table keeps answering unsupported.
+    IOReturn setGammaTable(void *) override {return kIOReturnSuccess;}
+    IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
+    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
+    // No color matrix hardware either; the compositor's matrix is accepted, as the virtual-machine display accepts it.
+    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}
+#endif
 #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
     NATIVE_LEGACY_LEAVES(LEAF)
 #undef LEAF
