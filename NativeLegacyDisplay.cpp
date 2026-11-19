@@ -5,12 +5,22 @@
 // Reuse the unchanged original generic framebuffer implementation. Unknown
 // backend leaves stop; this class is not yet a published system display.
 #include "OriginalLegacyFramebufferABI.h"
+#include "NativeExternalDisplay.h"
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+#include <libkern/crypto/sha2.h>
+#include <uuid/uuid.h>
+extern "C" IOReturn native_legacy_send_notification(uint64_t *, IOReturn, uint64_t *, uint32_t, uint32_t);
+extern "C" uint64_t native_legacy_surface_plane_base(OSObject *,uint32_t);
+extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t);
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t,unsigned);
+#endif
 #include "NativeGOPWire.h"
 #include "NativeHalfCodes.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/thread_call.h>
 #include <IOKit/IOLocks.h>
@@ -146,6 +156,11 @@ static uint8_t *halfTable() {
     if(!__sync_bool_compare_and_swap(&table,(uint8_t *)nullptr,made))IOFree(made,32768);
     return table;
 }
+static inline uint32_t nativeHalfPixel(uint64_t value,const uint8_t *table) {
+    auto channel=[table](uint32_t bits) -> uint32_t {return bits&0x8000?0:table[bits];};
+    return 0xff000000u | (channel(uint16_t(value))<<16) |
+           (channel(uint16_t(value>>16))<<8) | channel(uint16_t(value>>32));
+}
 // Rows of RGBA half floats to the scanout's BGRA rows (alpha opaque). Returns false when the table cannot be made or a row runs past either end.
 static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
                             uint32_t width,uint32_t height) {
@@ -155,12 +170,7 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
     for(uint32_t y=0;y<height;++y) {
         const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
         volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
-        for(uint32_t x=0;x<width;++x) {
-            const uint64_t p=in[x];
-            const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
-            const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
-            out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
-        }
+        for(uint32_t x=0;x<width;++x)out[x]=nativeHalfPixel(in[x],table);
     }
     return true;
 }
@@ -170,15 +180,16 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
 extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
 IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
-// macOS reads the display's modes from its timing and color elements (CoreDisplay, WindowServer): IOAVFamily's constructors, bound
-// by the build (IOAVVideoTimingElement::withData, ::setColorElements, IOAVVideoColorElement::withCapabilities). The enumerations
-// are passed as their integer values.
-extern "C" OSObject *native_legacy_ioav_timing(const void *data,uint32_t standardType,uint32_t timingStandard);
-extern "C" void native_legacy_ioav_timing_colors(OSObject *timing,OSArray *colors);
 // IOMobileFramebufferLegacy::hotPlug_notify(unsigned long long) (macOS): the digital out state IOMobileFramebufferGetDigitalOutState answers.
 extern "C" void native_legacy_hotplug_notify(void *display,uint64_t state);
 // The request fields validateSwap reads (rectangles, layer masks, options, dimensions, surfaces), for the rejection report of the board probe.
 extern "C" const unsigned native_legacy_request_layout[6]={kRequestRect0,kRequestRect1,kRequestMasks,kRequestOptions,kRequestDims,kRequestSurfaces};
+#endif
+#if (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+// IOAVFamily supplies the serialization of the single hardware timing and
+// color mode that IOMobileFramebuffer asks for through the registry.
+extern "C" OSObject *native_legacy_ioav_timing(const void *data,uint32_t standardType,uint32_t timingStandard);
+extern "C" void native_legacy_ioav_timing_colors(OSObject *timing,OSArray *colors);
 extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t depth,uint32_t encoding,uint32_t range,uint32_t eotf,
     uint32_t colorimetry,bool,const OSDictionary *,const OSDictionary *,const OSDictionary *,const OSSet *);
 // IOAVElement: its ID (u64) and score (u32); the byte after the score marks an invalid score (IOAVElement::init clears the ID,
@@ -188,6 +199,12 @@ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
 #endif
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+static bool gPanelDmaLeftReady;
+extern "C" bool native_legacy_panel_dma_left_ready() {
+    return __atomic_load_n(&gPanelDmaLeftReady,__ATOMIC_ACQUIRE);
+}
+#endif
 // The hard IRQ queues one coalesced callout. The callout enters the display
 // gate in thread context. The spin lock protects the registered owner.
 static IOSimpleLock *gFenceIrqLock=nullptr;
@@ -215,6 +232,383 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool primary=false;
     bool logicalPM=false;
     bool transferred=false;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+    bool external=false;
+    NativeExternalDisplayLink externalLink={};
+    bool externalAccepting=false;
+    unsigned externalFrames=0, externalRejected=0, externalFailures=0;
+    const OriginalLegacySwapRequest *externalLatch=nullptr;
+    uint64_t externalCopyUs=0, externalLatchUs=0;
+    uint32_t externalFormat=0;
+    bool externalLatchCancelled=false;
+    thread_call_t externalCopyCall=nullptr;
+    struct ExternalFrame {
+        NativeLegacyRect source{},target{};
+        uint64_t offset=0,stride=0;
+        uint32_t format=0;
+    };
+    struct ExternalCopy {
+        ExternalFrame frame{};
+        IOMemoryDescriptor *source=nullptr;
+        unsigned sequence=0;
+        uint64_t started=0, finished=0;
+        uint64_t mapUs=0, invalidateUs=0, blitUs=0, queueUs=0;
+        IOReturn status=kIOReturnNotReady;
+        bool done=false;
+    } externalCopy;
+    static constexpr uint32_t kExternalFramebufferID=0x12;
+    static constexpr unsigned kExternalMinScaleFraction=2,kExternalMaxScale=2;
+
+    bool publishExternalCapabilities() {
+        OSDictionary *scaling=OSDictionary::withCapacity(2);
+        const bool ok=scaling && publishOneLayer(true) && publishSourceLimits(true) &&
+            putNumber(scaling,"RGBLayer_MinScaleFraction",kExternalMinScaleFraction) &&
+            putNumber(scaling,"RGBLayer_MaxScale",kExternalMaxScale) && setProperty("IOMFBScalingLimits",scaling) &&
+            // Reload scaling on HPD. Keep QuartzCore's established format negotiation.
+            setProperty("IOMFBHotplugKeysChangedKey",kOSBooleanTrue);
+        OSSafeReleaseNULL(scaling);
+        return ok;
+    }
+
+    unsigned externalRefresh() const {
+        const auto &l=externalLink;
+        const uint64_t totals=uint64_t(l.width+l.hfront+l.hsync+l.hback)*(l.height+l.vfront+l.vsync+l.vback);
+        return totals?unsigned((uint64_t(l.pixelKHz)*1000+totals/2)/totals):0;
+    }
+
+    bool publishExternalIdentity(const NativeExternalDisplayLink &link) {
+        if(!link.edid || link.edidBytes<128)return false;
+        const auto *edid=link.edid;
+        uint32_t serial=0;
+        memcpy(&serial,edid+12,sizeof(serial));
+        SHA256_CTX hash;
+        uint8_t digest[SHA256_DIGEST_LENGTH];
+        constexpr char domain[]="UniXNU DisplayPort EDID";
+        SHA256_Init(&hash);
+        SHA256_Update(&hash,domain,sizeof(domain));
+        // A serial identifies the monitor across changes to modes or
+        // adapters. Otherwise use its base EDID without extension count
+        // and checksum, which can change when an extension cannot be read.
+        if(serial && serial!=UINT32_MAX)SHA256_Update(&hash,edid+8,8);
+        else SHA256_Update(&hash,edid,126);
+        SHA256_Final(digest,&hash);
+        digest[6]=(digest[6]&0x0f)|0x80; // UUIDv8, custom name-derived payload.
+        digest[8]=(digest[8]&0x3f)|0x80;
+        uuid_string_t uuid;
+        uuid_unparse_upper(digest,uuid);
+        return setProperty("IOMFBUUID",uuid);
+    }
+
+    void publishHotplug(bool connected) {
+        auto *self=reinterpret_cast<unsigned char *>(this);
+        const uint32_t state=connected;
+        memcpy(self+kLegacyDigitalState,&state,sizeof(state));
+        setProperty("IOMFBDisplayConnected",connected);
+        // Same two scalar words as the original 24A446 AP hot-plug sender,
+        // using the notification list from the Legacy family's registration.
+        unsigned listeners=0;
+        void *head=nullptr;
+        memcpy(&head,self+kLegacyHpdClients,sizeof(head));
+        for(auto *node=static_cast<unsigned char *>(head);node;) {
+            unsigned char *next=nullptr;
+            memcpy(&next,node,sizeof(next));
+            uint64_t arguments[2]={state,0};
+            native_legacy_send_notification(reinterpret_cast<uint64_t *>(node+0x18),kIOReturnSuccess,arguments,2,1);
+            ++listeners;
+            node=next;
+        }
+        messageClients(kIOMessageServicePropertyChange);
+        printf("[dp desktop] hotplug=%u id=%u listeners=%u\n",state,kExternalFramebufferID,listeners);
+    }
+
+    IOReturn updateExternal(const NativeExternalDisplayLink *link) {
+        if(!link) {
+            if(!externalAccepting)return kIOReturnSuccess;
+            externalAccepting=false;
+            drainExternalCopy();
+            OriginalLegacyStateRequest power={0,0,0,0,1,{}};
+            applyStateRequest(&power,false);
+            clearFenceWait();
+            transferred=false;
+            for(auto &entry: validated)entry=nullptr;
+            stopVsync();
+            publishHotplug(false);
+            printf("[dp desktop] disconnected frames=%u rejected=%u failures=%u\n",externalFrames,externalRejected,externalFailures);
+            // A registered client may still query the last mode while it
+            // processes disconnect. Only the live board callbacks expire.
+            externalLink.owner=nullptr;
+            externalLink.acquire=nullptr;
+            externalLink.submit=nullptr;
+            externalLink.poll=nullptr;
+            externalLink.submitSurface=nullptr;
+            externalLink.submitXr10=nullptr;
+            return kIOReturnSuccess;
+        }
+        if(externalAccepting || !link->width || !link->height || !link->acquire || !link->submit || !link->poll)return kIOReturnNotReady;
+        externalLink=*link;
+        externalLink.edid=nullptr;
+        if(!replaceDefaultSurface(link->width,link->height)) {
+            externalLink={};
+            printf("[dp desktop] default IOSurface allocation failed\n");
+            return kIOReturnNoMemory;
+        }
+        installBootDimensions(link->width,link->height);
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        if(width!=link->width || height!=link->height){externalLink={};return kIOReturnUnsupported;}
+        auto *edid=link->edidBytes?OSData::withBytes(link->edid,link->edidBytes):nullptr;
+        if(edid) {
+            setProperty("IODisplayEDID",edid);
+            edid->release();
+        } else removeProperty("IODisplayEDID");
+        setProperty("DisplayWidth",width,32);
+        setProperty("DisplayHeight",height,32);
+        if(!publishDisplayAttributes(width,height,link) || !publishExternalIdentity(*link) ||
+           !publishExternalCapabilities()) {
+            externalLink={};
+            printf("[dp desktop] mode or monitor identity publication failed\n");
+            return kIOReturnNoResources;
+        }
+        externalFrames=externalRejected=externalFailures=0;
+        externalAccepting=true;
+        announcePoweredByFirmware();
+        native_legacy_set_refresh_properties(this);
+        startVsync();
+        printf("[dp desktop] mode=%ux%u pixel=%u edid=%u refresh=%u\n",
+               width,height,link->pixelKHz,link->edidBytes,externalRefresh());
+        printf("[dp desktop] caps hotplug reload=1 scale min=1/%u max=%u\n",
+               kExternalMinScaleFraction,kExternalMaxScale);
+        publishHotplug(true);
+        return kIOReturnSuccess;
+    }
+
+    bool externalFrameLayout(const OriginalLegacySwapRequest *request,OSObject *surface,
+                             IOMemoryDescriptor *memory,ExternalFrame &frame,unsigned &reason) {
+        const auto *bytes=reinterpret_cast<const unsigned char *>(request);
+        memcpy(&frame.source,bytes+kRequestRect0,sizeof(frame.source));
+        memcpy(&frame.target,bytes+kRequestRect1,sizeof(frame.target));
+        uint32_t options[3]={};
+        memcpy(options,bytes+kRequestOptions,sizeof(options));
+        uint32_t dims[2]={};
+        memcpy(dims,bytes+kRequestDims,sizeof(dims));
+        const uint64_t width=native_legacy_surface_width(surface),height=native_legacy_surface_height(surface);
+        reason=3;
+        if(width>16384 || height>16384 || dims[0]!=externalLink.width || dims[1]!=externalLink.height ||
+           options[0] || options[1] || options[2] ||
+           !frame.source.fits(uint32_t(width),uint32_t(height)) ||
+           !frame.target.fits(externalLink.width,externalLink.height))return false;
+
+        reason=4;
+        frame.format=native_legacy_surface_format(surface);
+        const uint32_t planes=native_legacy_surface_planes(surface);
+        const bool packedXR=frame.format==0x62336138 && planes==2;
+        const bool half=nativeHalf(frame.format,planes);
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+           !(packedXR || half || nativeBgra(frame.format,planes)))return false;
+        uint64_t length=native_legacy_surface_allocation(surface);
+        if(length>UINT32_MAX || length>memory->getLength())return false;
+        frame.stride=native_legacy_surface_stride(surface);
+        if(packedXR) {
+            frame.offset=native_legacy_surface_plane_base(surface,0);
+            frame.stride=native_legacy_surface_plane_stride(surface,0);
+            uint64_t alphaOffset=native_legacy_surface_plane_base(surface,1);
+            // The GPU bridge's linear layout for b3a8 without plane rows.
+            if(!frame.stride)frame.stride=(width*4+63)&~uint64_t(63);
+            if(!alphaOffset) {
+                const uint64_t alphaStride=(width+63)&~uint64_t(63);
+                if(frame.offset>length || (frame.stride+alphaStride)<frame.stride ||
+                   (frame.stride+alphaStride)>(length-frame.offset)/height)return false;
+                alphaOffset=frame.offset+frame.stride*height;
+            }
+            if(alphaOffset<=frame.offset || alphaOffset>length)return false;
+            length=alphaOffset; // Never read the alpha plane as color.
+        }
+        const unsigned pixelBytes=half?8:4;
+        if(frame.offset>length || (frame.offset%pixelBytes) || (frame.stride%pixelBytes) ||
+           !native_legacy_external_bounds(uint32_t(width),uint32_t(height),pixelBytes,
+                                          frame.stride,length-frame.offset))return false;
+        reason=0;
+        return true;
+    }
+
+    IOReturn copyExternal(ExternalCopy &job) {
+        const auto &frame=job.frame;
+        const uint32_t width=externalLink.width,height=externalLink.height;
+        if(job.source && frame.format==0x62336138 && externalLink.submitXr10) {
+            const uint64_t start=frame.offset+uint64_t(frame.source.y)*frame.stride+uint64_t(frame.source.x)*4;
+            const uint64_t submitStart=nowUs();
+            const auto status=externalLink.submitXr10(externalLink.owner,job.source,uint32_t(start),
+                uint32_t(frame.stride),frame.source.width,frame.source.height,
+                {frame.target.width,frame.target.height,frame.target.x,frame.target.y});
+            job.queueUs=nowUs()-submitStart;
+            return status;
+        }
+        if(job.source && externalLink.submitSurface && nativeBgra(frame.format,0) &&
+           frame.source.width==frame.target.width && frame.source.height==frame.target.height) {
+            const uint64_t start=frame.offset+uint64_t(frame.source.y)*frame.stride+uint64_t(frame.source.x)*4;
+            if(!(start&63) && !(frame.stride&63) && frame.stride<=0xffff) {
+                const uint64_t submitStart=nowUs();
+                const auto status=externalLink.submitSurface(externalLink.owner,job.source,
+                    uint32_t(start),uint32_t(frame.stride),{frame.target.width,frame.target.height,frame.target.x,frame.target.y});
+                job.queueUs=nowUs()-submitStart;
+                return status;
+            }
+        }
+        void *pixels=nullptr;uint32_t pitch=0,length=0;
+        auto status=externalLink.acquire(externalLink.owner,&pixels,&pitch,&length);
+        if(status!=kIOReturnSuccess)return status;
+        if(!pixels || (reinterpret_cast<uintptr_t>(pixels)&3) || (pitch&3) ||
+           !native_legacy_external_bounds(width,height,4,pitch,length))return kIOReturnBadArgument;
+        if(!job.source) {
+            if(!native_legacy_fill_pixels(pixels,length,pitch,width,height,0xff000000U))return kIOReturnBadArgument;
+            return externalLink.submit(externalLink.owner);
+        }
+        auto *memory=job.source;
+        const uint64_t mapStart=nowUs();
+        auto *map=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+        if(!map || !map->getVirtualAddress() || map->getLength()<memory->getLength() || map->getLength()>UINT32_MAX) {
+            OSSafeReleaseNULL(map);
+            return kIOReturnNoMemory;
+        }
+        const uint64_t mapped=nowUs();
+        job.mapUs=mapped-mapStart;
+        const auto address=map->getVirtualAddress();
+        const unsigned pixelBytes=frame.format==0x52476841?8:4;
+        // Only synchronize the rectangle read from plane 0. The width, offset
+        // and rows were bounded against the source allocation under the gate.
+        const uint64_t first=frame.offset+frame.source.y*frame.stride+uint64_t(frame.source.x)*pixelBytes;
+        const uint64_t span=(frame.source.height-1)*frame.stride+uint64_t(frame.source.width)*pixelBytes;
+        // Uke's ArmCpu registers no outer cache callback. The prepared
+        // kernel mapping can use the same PoC maintenance in one range,
+        // avoiding a physical lookup and barrier on every 4 KiB page.
+        FlushPoC_DcacheRegion(address+first,unsigned(span));
+        const uint64_t invalidated=nowUs();
+        job.invalidateUs=invalidated-mapped;
+        const auto *source=reinterpret_cast<const void *>(address+frame.offset);
+        if(frame.format==0x62336138 &&
+           (job.sequence<=6 || job.sequence%120<=1)) {
+            unsigned zero=0,lit=0;
+            for(unsigned y=0;y<9;++y) {
+                const auto *row=reinterpret_cast<const uint32_t *>(address+frame.offset+
+                    (frame.source.y+(2*y+1)*frame.source.height/18)*frame.stride)+frame.source.x;
+                for(unsigned x=0;x<16;++x) {
+                    const uint32_t color=row[(2*x+1)*frame.source.width/32]&0x3fffffffU;
+                    zero+=color==0;
+                    lit+=(native_legacy_xr10_to_bgra(color)&0xffffffU)!=0;
+                }
+            }
+            printf("[dp desktop] XR10 input frame=%u source=%u,%u %ux%u target=%u,%u %ux%u offset=%llu pitch=%llu zero=%u/144 nonblack=%u/144\n",
+                   job.sequence,frame.source.x,frame.source.y,frame.source.width,frame.source.height,
+                   frame.target.x,frame.target.y,frame.target.width,frame.target.height,
+                   frame.offset,frame.stride,zero,lit);
+        }
+        if(!frame.target.covers(width,height))
+            native_legacy_external_black_border(pixels,pitch,width,height,frame.target);
+        if(frame.format==0x62336138 && 2*frame.source.width==3*frame.target.width &&
+           2*frame.source.height==3*frame.target.height) {
+            native_legacy_external_xr10_downscale(pixels,pitch,frame.target,source,frame.stride,frame.source);
+        } else if(frame.format==0x62336138) {
+            native_legacy_external_rectangle<uint32_t>(pixels,pitch,frame.target,source,frame.stride,
+                frame.source,native_legacy_xr10_to_bgra);
+        } else if(frame.format==0x52476841) {
+            const uint8_t *table=halfTable();
+            if(!table){map->release();return kIOReturnNoMemory;}
+            native_legacy_external_rectangle<uint64_t>(pixels,pitch,frame.target,source,frame.stride,frame.source,
+                [table](uint64_t value){return nativeHalfPixel(value,table);});
+        } else {
+            native_legacy_external_rectangle<uint32_t>(pixels,pitch,frame.target,source,frame.stride,
+                frame.source,[](uint32_t value){return value;});
+        }
+        job.blitUs=nowUs()-invalidated;
+        map->release();
+        const uint64_t submitStart=nowUs();
+        const auto result=externalLink.submit(externalLink.owner);
+        job.queueUs=nowUs()-submitStart;
+        return result;
+    }
+
+    static void externalCopyWorker(thread_call_param_t owner,thread_call_param_t) {
+        auto *display=static_cast<NativeLegacyDisplay *>(owner);
+        auto &job=display->externalCopy;
+        job.status=display->copyExternal(job);
+        job.finished=nowUs();
+        // Do not enter the framebuffer gate here. Disconnect drains the call
+        // under that gate before taking the AUX session and buffers away.
+        __atomic_store_n(&job.done,true,__ATOMIC_RELEASE);
+    }
+
+    void drainExternalCopy() {
+        if(latchTimer)latchTimer->cancelTimeout();
+        if(externalCopyCall)thread_call_cancel_wait(externalCopyCall);
+        OSSafeReleaseNULL(externalCopy.source);
+        externalLatch=nullptr;
+    }
+
+    void kickExternal() {
+        if(!externalAccepting || transferred || externalLatch || !fenceTimer || !latchTimer || !externalCopyCall)return;
+        const auto *request=pendingSwapRequest();
+        if(!isValidated(request))return;
+        OSObject *surface=nullptr;
+        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+        if(surface && !gpuWrote(request)){transferred=true;return;}
+        externalCopy={};
+        externalCopy.sequence=externalFrames+1;
+        if(surface) {
+            auto *memory=native_legacy_surface_descriptor(surface);
+            unsigned reason=0;
+            if(!externalFrameLayout(request,surface,memory,externalCopy.frame,reason))return;
+            memory->retain();
+            externalCopy.source=memory;
+            if(!externalFrames) {
+                const auto &frame=externalCopy.frame;
+                const auto &src=frame.source;const auto &dst=frame.target;
+                printf("[dp desktop] frame layout format=%08x src=%u,%u %ux%u dst=%u,%u %ux%u offset=%llu stride=%llu\n",
+                       frame.format,src.x,src.y,src.width,src.height,dst.x,dst.y,dst.width,dst.height,frame.offset,frame.stride);
+            }
+        }
+        externalLatch=request;
+        externalLatchCancelled=false;
+        externalFormat=surface?native_legacy_surface_format(surface):0;
+        externalLatchUs=0;
+        externalCopy.started=nowUs();
+        transferred=true;
+        thread_call_enter(externalCopyCall);
+        latchTimer->setTimeoutUS(2000);
+    }
+
+    void pollExternal() {
+        if(!externalAccepting || !externalLatch)return;
+        if(!externalLatchUs) {
+            if(!__atomic_load_n(&externalCopy.done,__ATOMIC_ACQUIRE)) {latchTimer->setTimeoutUS(2000);return;}
+            OSSafeReleaseNULL(externalCopy.source);
+            if(externalCopy.status!=kIOReturnSuccess) {
+                if(++externalFailures<=8)printf("[dp desktop] worker copy failed status=%x\n",externalCopy.status);
+                externalLatch=nullptr;
+                transferred=false;
+                return;
+            }
+            externalLatchUs=externalCopy.finished;
+            externalCopyUs=externalCopy.finished-externalCopy.started;
+        }
+        const auto status=externalLink.poll(externalLink.owner);
+        if(status==kIOReturnBusy) {latchTimer->setTimeoutUS(1000);return;}
+        const auto *request=externalLatch;
+        externalLatch=nullptr;
+        if(status!=kIOReturnSuccess) {
+            if(++externalFailures<=8)printf("[dp desktop] latch failed status=%x\n",status);
+            return;
+        }
+        if(externalLatchCancelled || !isValidated(request) || pendingSwapRequest()!=request) {
+            transferred=false;
+            kickSwapQueue();
+            return;
+        }
+        if(++externalFrames<=4 || externalFrames%120==0)
+            printf("[dp desktop] presented frames=%u swap=%llu format=%08x copy_us=%llu latch_us=%llu map_us=%llu src_cache_us=%llu blit_us=%llu queue_us=%llu\n",
+                externalFrames,traceId(request),externalFormat,externalCopyUs,nowUs()-externalLatchUs,
+                externalCopy.mapUs,externalCopy.invalidateUs,externalCopy.blitUs,externalCopy.queueUs);
+        finishTransfer(request,true);
+    }
+#endif
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
     // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
     // every wait on it busy), so more than one can be pending.
@@ -391,6 +785,77 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     bool directOn=false,directBoot=true,latchTraceFinalOnly=false;
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+    uint32_t panelLeftPipe=kVig[0];
+    uint32_t panelFlipMask=3;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+    bool movePanelLeftToDma() {
+        constexpr uint32_t ctl=0x15000, vig=kVig[0], dma=0x26000;
+        constexpr uint32_t vigStage=7u, dmaStage=7u<<21;
+        constexpr uint32_t vigFetch=1u<<16, dmaFetch=1u<<1;
+        constexpr uint32_t vigFlush=1u, dmaFlush=1u<<12;
+        constexpr uint32_t commit=vigFlush|dmaFlush|(1u<<6)|(1u<<7)|(1u<<17);
+        auto read=[&](uint32_t offset){return mdp[offset/4];};
+        auto write=[&](uint32_t offset,uint32_t value){mdp[offset/4]=value;};
+        auto flush=[&] {
+            __asm__ volatile("dsb sy" ::: "memory");
+            write(kCtlFlush,commit);
+            __asm__ volatile("dsb sy" ::: "memory");
+            for(unsigned retry=0;retry<40;++retry) {
+                if(!(read(kCtlFlush)&commit))return true;
+                IOSleep(1);
+            }
+            return false;
+        };
+        const uint32_t fetch=read(ctl+0xfc),left=read(ctl),right=read(ctl+4);
+        const uint32_t leftExt=read(ctl+0x40),rightExt=read(ctl+0x44);
+        // Only the measured Cliffs dual-DSI, unscaled, single-plane boot
+        // configuration can transfer ownership. Do not borrow a live DMA.
+        if(read(0)!=0xa0010000 || !(read(0x3526c)&1) || !(read(0x3626c)&1) ||
+           read(kCtlFlush) || fetch!=0x30000 || !(left&vigStage) ||
+           ((left|right)&dmaStage) || ((leftExt|rightExt)&((1u<<18)|1u)) ||
+           read(vig)!=0x08580640 || read(vig+0x00c)!=read(vig) || read(vig+0x008) ||
+           read(vig+0x030)!=0x000237ff || read(vig+0x034)!=0x03020001 ||
+           read(vig+0x038)!=0x80000000 || !read(vig+0x014) || read(dma))return false;
+        constexpr uint32_t otherControls[]={0x16000,0x17000,0x18000};
+        for(uint32_t other:otherControls)
+            if(read(other+0xfc)&(vigFetch|dmaFetch))return false;
+        for(unsigned lm=0;lm<4;++lm) {
+            if((read(ctl+0x70+lm*4)&(0xfu<<12)) ||
+               (lm>=2 && (read(ctl+lm*4)&(vigStage|dmaStage))))return false;
+        }
+        constexpr uint32_t geometry[]={0x000,0x008,0x00c,0x010,0x014,0x018,0x01c,0x020,0x024,0x028,
+            0x030,0x034,0x038,0x040,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128};
+        constexpr uint32_t dmaRegisters[]={0x060,0x064,0x06c,0x070,0x074,0x078,0x170};
+        constexpr unsigned geometryCount=sizeof(geometry)/sizeof(geometry[0]);
+        uint32_t before[geometryCount],dmaBefore[sizeof(dmaRegisters)/sizeof(dmaRegisters[0])];
+        for(unsigned i=0;i<geometryCount;++i) {
+            before[i]=read(dma+geometry[i]);
+            write(dma+geometry[i],read(vig+geometry[i]));
+        }
+        const uint32_t rt[]={0xffff,0xfff0,1,read(dma+0x070)&~0xfu,0x44556666,0x00112233,0};
+        for(unsigned i=0;i<sizeof(rt)/sizeof(rt[0]);++i) {
+            dmaBefore[i]=read(dma+dmaRegisters[i]);
+            write(dma+dmaRegisters[i],rt[i]);
+        }
+        auto replaceStage=[](uint32_t stages){return (stages&~vigStage)|((stages&vigStage)<<21);};
+        write(ctl,replaceStage(left));
+        write(ctl+4,replaceStage(right));
+        write(ctl+0xfc,(fetch&~vigFetch)|dmaFetch);
+        if(!flush()) {
+            write(ctl,left);
+            write(ctl+4,right);
+            write(ctl+0xfc,fetch);
+            if(flush()) {
+                for(unsigned i=0;i<geometryCount;++i)write(dma+geometry[i],before[i]);
+                for(unsigned i=0;i<sizeof(rt)/sizeof(rt[0]);++i)write(dma+dmaRegisters[i],dmaBefore[i]);
+            }
+            return false;
+        }
+        panelLeftPipe=dma;
+        panelFlipMask=dmaFlush|2;
+        return true;
+    }
+#endif
     void startDirect() {
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
@@ -407,6 +872,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        unsigned dpXr10=0;PE_parse_boot_argn("uke-dp-xr10", &dpXr10,sizeof(dpXr10));
+        if(dpXr10==1) {
+            const bool moved=movePanelLeftToDma();
+            __atomic_store_n(&gPanelDmaLeftReady,moved,__ATOMIC_RELEASE);
+            printf("[dp xr10] panel DMA1 ownership=%u\n",unsigned(moved));
+        }
+#endif
         unsigned diag=0;PE_parse_boot_argn("sheng-diag",&diag,sizeof(diag));
         latchTraceFinalOnly=diag==2;
         directOn=true;gDirectDisplay=this;
@@ -426,9 +899,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void flip(uint32_t iova,uint32_t stride) {
         shownStride=stride;
-        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
+        const uint32_t pipes[]={panelLeftPipe,kVig[1]};
+        for(uint32_t pipe:pipes){mdp[(pipe+0x14)/4]=iova;mdp[(pipe+0x24)/4]=stride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
-        mdp[kCtlFlush/4]=0x3;
+        mdp[kCtlFlush/4]=panelFlipMask;
         __asm__ volatile("dsb sy" ::: "memory");
     }
     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
@@ -446,17 +920,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
             native_legacy_direct[6]=native_legacy_direct[6]+1;
         }
-        if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
-        unsigned count=0;bool ok=true;
-        for(IOByteCount offset=0;offset<memory->getLength() && ok;) {
-            IOByteCount length=0;
-            const addr64_t pa=memory->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-            if(!pa || (pa&0xfff) || !length){ok=false;break;}
-            for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096)directPages[count++]=pa+at;
-            offset+=length;
-        }
-        const uint32_t iova=ok?native_ufs_dpu_map(unsigned(pick),directPages,count):0;
-        if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
+        const unsigned count=native_dpu_wire_pages(memory,directPages,8192);
+        const uint32_t iova=count?native_ufs_dpu_map(unsigned(pick),directPages,count):0;
+        if(!iova){if(count)memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
         surface->retain();memory->retain();
         slot={surface,memory,iova,directClock,directPages[0]};
         native_legacy_direct[1]=native_legacy_direct[1]+1;
@@ -519,10 +985,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
     void latchTick() {
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external){pollExternal();return;}
+#endif
         if(!latchRequest)return;
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);
         const uint32_t flush=mdp[kCtlFlush/4];
-        const bool waiting=(flush&0x3) && ns<50000000ull;
+        const bool waiting=(flush&panelFlipMask) && ns<50000000ull;
         if(!latchTraceFinalOnly || !waiting)
             gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         if(waiting){latchTimer->setTimeoutUS(500);return;}
@@ -533,7 +1002,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // A negative pending slot is the pre-filled GOP buffer. Keep the old
         // direct slot pinned until the DPU has latched that buffer.
         const bool blank = pendingSlot < 0;
-        const bool latched = !(flush & 0x3);
+        const bool latched = !(flush & panelFlipMask);
         if (!blank || latched) shownSlot = pendingSlot;
         if (blank && latched) {
             directBoot = true;
@@ -575,7 +1044,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void startVsync() {
         unsigned hz=native_legacy_refresh_hz();
-        if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
+        bool scanout=primary && bootMapping;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external){scanout=externalAccepting;hz=externalRefresh();}
+#endif
+        if(!hz || hz>240 || !scanout || vsyncTimer)return;
         IOWorkLoop *loop=getWorkLoop();
         if(!loop)return;
         IOTimerEventSource *timer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::vsyncFired);
@@ -595,6 +1068,85 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
     }
 public:
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+    IOReturn startExternal(IOService *provider) {
+        external=true;
+        // 24A446 reads a CFBoolean from the framebuffer service and
+        // a four-byte CFData index from its provider under the same key.
+        auto *identity=OSDynamicCast(OSData,provider->getProperty("external"));
+        if(!identity || identity->getLength()!=sizeof(uint32_t) || !setProperty("external",kOSBooleanTrue) ||
+           !publishExternalCapabilities() ||
+           !setProperty("IOMFBDisplayConnected",false) || !attach(provider))return kIOReturnNoResources;
+        if(!startDisplay(provider)){detach(provider);return kIOReturnNotReady;}
+        auto *loop=getWorkLoop();
+        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+        externalCopyCall=thread_call_allocate_with_options(&NativeLegacyDisplay::externalCopyWorker,this,
+                                                           THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+        if(!fenceTimer || !latchTimer || !externalCopyCall || loop->addEventSource(fenceTimer)!=kIOReturnSuccess ||
+           loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+            stop(provider);
+            detach(provider);
+            return kIOReturnNoResources;
+        }
+        return kIOReturnSuccess;
+    }
+
+    void registerExternal() {
+        IOService::registerService();
+        printf("[dp desktop] connector registered id=%u state=disconnected registry=%llx\n",
+               kExternalFramebufferID,getRegistryEntryID());
+    }
+
+    IOReturn setExternalLink(const NativeExternalDisplayLink *link) {
+        auto *loop=getWorkLoop();
+        if(!loop)return kIOReturnNotReady;
+        return loop->runAction([](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+            return static_cast<NativeLegacyDisplay *>(owner)->updateExternal(static_cast<NativeExternalDisplayLink *>(arg));
+        },this,const_cast<NativeExternalDisplayLink *>(link));
+    }
+
+    uint32_t getFramebufferID() override {
+        return external?kExternalFramebufferID:0x11;
+    }
+
+    IOReturn readExternalMode(void *,uint32_t block,uint32_t offset,const uint64_t *,
+                              uint32_t inputWords,void *output,uint32_t outputBytes) override {
+        // 24A446 IOMobileFramebufferGetDigitalOutMode reads timing and
+        // color IDs at bytes 4 and 8 of GetBlock(0x41)'s 44-byte result.
+        if(!external || block!=0x41)return kIOReturnUnsupported;
+        if(offset || inputWords || !output || outputBytes!=44)return kIOReturnBadArgument;
+        auto *loop=getWorkLoop();
+        if(!loop)return kIOReturnNotReady;
+        return loop->runAction([](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+            if(!static_cast<NativeLegacyDisplay *>(owner)->externalAccepting)return kIOReturnNotReady;
+            const uint32_t words[11]={0,kDisplayTimingID,kDisplayColorID};
+            memcpy(arg,words,sizeof(words));
+            return kIOReturnSuccess;
+        },this,output);
+    }
+
+    IOReturn setDisplayMode(uint32_t colorID,uint32_t timingID) override {
+        if(!external)return kIOReturnUnsupported;
+        // Selector 23 passes the color element first and the timing
+        // element second, as in setDigitalOutMode on macOS.
+        struct ModeSelection {uint32_t colorID,timingID;};
+        ModeSelection mode={colorID,timingID};
+        auto *loop=getWorkLoop();
+        if(!loop)return kIOReturnNotReady;
+        return loop->runAction([](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+            const auto &mode=*static_cast<const ModeSelection *>(arg);
+            auto *display=static_cast<NativeLegacyDisplay *>(owner);
+            const bool ready=display->externalAccepting;
+            const bool supported=mode.colorID==kDisplayColorID && mode.timingID==kDisplayTimingID;
+            printf("[dp desktop] set mode timing=%u color=%u ready=%u supported=%u\n",
+                   mode.timingID,mode.colorID,ready,supported);
+            if(!ready)return kIOReturnNotReady;
+            if(!supported)return kIOReturnUnsupported;
+            return display->setProperty("DPTimingModeId",mode.timingID,32)?kIOReturnSuccess:kIOReturnNoResources;
+        },this,&mode);
+    }
+#endif
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
     void gpuComplete(int status) {
         struct Args {NativeLegacyDisplay *display;int status;} args={this,status};
@@ -606,6 +1158,13 @@ public:
     }
     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external) {
+            externalAccepting=false;
+            drainExternalCopy();
+            if(externalCopyCall){thread_call_free(externalCopyCall);externalCopyCall=nullptr;}
+        }
+#endif
         stopFenceIrq();stopVsync();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
         directToBoot();latchRequest=nullptr;fenceFor=nullptr;fenceSince=0;pendingSlot=-1;
@@ -640,14 +1199,24 @@ public:
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
     // scaler, which does not exist here (backboardd aborts: "Failed to create IOSurfaceAccelerator"). This display scans out one layer.
-    void publishOneLayer() {
-        OSDictionary *layers=OSDictionary::withCapacity(1);
+    bool publishOneLayer(bool fullFrame=false) {
+        OSDictionary *layers=OSDictionary::withCapacity(fullFrame?2:1);
         OSNumber *count=OSNumber::withNumber(1ULL,32);
-        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
+        OSNumber *required=fullFrame?OSNumber::withNumber(1ULL,32):nullptr;
+        // The external path reads every pixel in the submitted rectangle and
+        // replaces the scanout buffer. Partial framebuffer updates are unsafe.
+        const bool ok=layers && count && layers->setObject("MaxNumLayers",count) &&
+            (!fullFrame || (required && layers->setObject("FullFrameRequired",required))) &&
+            setProperty("IOMFBNumLayers",layers);
+        OSSafeReleaseNULL(required);
         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+        return ok;
     }
     bool startDisplay(IOService *provider) {
         if(!IOMobileFramebufferLegacy::start(provider))return false;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external)return true;
+#endif
         if(!native_legacy_ring) {
             const uint32_t cap=65536;
             volatile uint64_t (*memory)[2]=(volatile uint64_t (*)[2])IOMallocZero(sizeof(uint64_t)*2*cap);
@@ -684,6 +1253,9 @@ public:
     // The explicit offline system-client experiment publishes only the real
     // GOP mode. Unknown backend calls retain their stop-with-caller guards.
     void registerService(IOOptionBits options=0) override {
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external)return; // startExternal publishes after installing its fence source.
+#endif
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
@@ -701,6 +1273,16 @@ public:
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
         unsigned hz=native_legacy_refresh_hz();
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external) {
+            hz=externalRefresh();
+            if(!hz)return false;
+            const uint64_t interval=(1ull<<32)/hz;
+            uint64_t ticks=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&ticks);
+            words[0]=words[2]=interval;words[1]=words[3]=ticks;
+            return true;
+        }
+#endif
         if(hz<=60 || hz>240)return true;
         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
         const uint64_t interval=(1ull<<32)/hz;
@@ -726,6 +1308,9 @@ public:
         kicking=false;
     }
     void kickOnce() {
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external){kickExternal();return;}
+#endif
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
         stat(1);
         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
@@ -938,6 +1523,13 @@ public:
         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
         if(!(retire==1 || cpuPresent==1 || force))return false;
         if(!activateOnlyPendingSwap(request))return false;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external) {
+            removeValidated(request);
+            IOMobileFramebufferLegacy::completeCurrentSwap();
+            return true;
+        }
+#endif
         stat(11);note(6,-1,request);
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
@@ -961,6 +1553,17 @@ public:
     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
     bool cancelSwapsAfterTimeout() override {
         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(externalLatch) {
+            externalLatchCancelled=true;
+            // The original family can give the surface back to its writer as
+            // soon as cancellation returns. Quiesce any outstanding read.
+            if(thread_call_cancel_wait(externalCopyCall)) {
+                externalCopy.status=kIOReturnAborted;
+                __atomic_store_n(&externalCopy.done,true,__ATOMIC_RELEASE);
+            }
+        }
+#endif
         clearFenceWait();
         fenceTarget=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         for(auto &entry: validated)entry=nullptr;
@@ -1052,36 +1655,48 @@ public:
         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
-        if(enabled==1 && logicalPM && primary && bootMapping && request) {
+        bool available=logicalPM && primary && bootMapping;
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external)available=externalAccepting;
+#endif
+        if(enabled==1 && available && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
                native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
-                reason=3;bool rectangles=true;
-                const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
-                for(unsigned offset: rectOffsets) {
-                    uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
-                }
-                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
-                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
-                    reason=4;
-                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
-                    // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
-                    // which the request's rectangles already name as the whole display, is copied.
-                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
-                       nativeScanoutFormat(format,planes) &&
-                       memory && memory->metaCast("IOMemoryDescriptor") &&
-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
-                           native_legacy_surface_allocation(surface),memory->getLength())) {
-                        reason=0;accepted=true;
-                        countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
-                    } else {
-                        if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
-                        native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),
-                            native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),
-                            native_legacy_surface_allocation(surface),memory?memory->getLength():0);
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+                if(external) {
+                    ExternalFrame frame;
+                    accepted=externalFrameLayout(request,surface,native_legacy_surface_descriptor(surface),frame,reason);
+                } else
+#endif
+                {
+                    reason=3;bool rectangles=true;
+                    const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
+                    for(unsigned offset: rectOffsets) {
+                        uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+                        rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
+                    }
+                    bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                    if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                        reason=4;
+                        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+                        // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+                        // which the request's rectangles already name as the whole display, is copied.
+                        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+                        if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                           nativeScanoutFormat(format,planes) &&
+                           memory && memory->metaCast("IOMemoryDescriptor") &&
+                           native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+                               native_legacy_surface_allocation(surface),memory->getLength())) {
+                            reason=0;accepted=true;
+                            countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+                        } else {
+                            if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
+                            native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),
+                                native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),
+                                native_legacy_surface_allocation(surface),memory?memory->getLength():0);
+                        }
                     }
                 }
             }
@@ -1096,6 +1711,29 @@ public:
                 reason=5;accepted=true;
             }
         }
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external) {
+            if(accepted)addValidated(request);
+            else {
+                removeValidated(request);
+                if(++externalRejected<=8 && request) {
+                    printf("[dp desktop] swap rejected reason=%u dims=%ux%u src=%u,%u %ux%u dst=%u,%u %ux%u options=%x/%x/%x\n",
+                        reason,word(kRequestDims),word(kRequestDims+4),
+                        word(kRequestRect0),word(kRequestRect0+4),word(kRequestRect0+8),word(kRequestRect0+12),
+                        word(kRequestRect1),word(kRequestRect1+4),word(kRequestRect1+8),word(kRequestRect1+12),
+                        word(kRequestOptions),word(kRequestOptions+4),word(kRequestOptions+8));
+                    if(surface && surface->metaCast("IOSurface")) {
+                        auto *memory=native_legacy_surface_descriptor(surface);
+                        printf("[dp desktop] rejected surface format=%08x planes=%u size=%llux%llu stride=%llu bytes=%llu\n",
+                            native_legacy_surface_format(surface),native_legacy_surface_planes(surface),
+                            native_legacy_surface_width(surface),native_legacy_surface_height(surface),
+                            native_legacy_surface_stride(surface),memory?memory->getLength():0);
+                    }
+                }
+            }
+            return accepted;
+        }
+#endif
         if(accepted){
             // The OS's compositor now owns the panel: the kernel console stops drawing into the framebuffer and stays on the serial
             // console, as IOFramebuffer does when the window server takes a Mac's display over. With vc-text=1 (text console on the
@@ -1126,11 +1764,21 @@ public:
         *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
     }
     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external) {
+            const auto status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);
+            printf("[dp desktop] client type=%u status=%x\n",type,status);
+            return status;
+        }
+#endif
         native_legacy_client_enter(task,type);
         IOReturn status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);
         native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;
     }
     bool startHardware() override {
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(external)return true; // The connector owns hardware only while trained.
+#endif
         unsigned enabled=0;
         PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));
         if(enabled!=1)return false;
@@ -1165,9 +1813,34 @@ public:
         }
         OSSafeReleaseNULL(mapping);return valid;
     }
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+#if (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
     static bool putNumber(OSDictionary *d,const char *key,uint64_t value,unsigned bits=32) {
         OSNumber *n=OSNumber::withNumber(value,bits);bool ok=n && d->setObject(key,n);OSSafeReleaseNULL(n);return ok;
+    }
+    static bool putPipeLimit(OSDictionary *dictionary,const char *key,uint32_t limit) {
+        OSArray *values=OSArray::withCapacity(1);
+        OSNumber *value=OSNumber::withNumber(limit,32);
+        const bool ok=values && value && values->setObject(value) && dictionary->setObject(key,values);
+        OSSafeReleaseNULL(value);
+        OSSafeReleaseNULL(values);
+        return ok;
+    }
+    bool publishSourceLimits(bool externalPipe) {
+        OSDictionary *source=OSDictionary::withCapacity(externalPipe?7:5);
+        // QuartzCore clamps logical scale against the single pipe's source
+        // dimensions. The rectangle renderer accepts a UHD compose surface
+        // and scales it into the EDID scanout mode.
+        constexpr uint32_t pipeWidth=3840,pipeHeight=2160;
+        const bool ok=source && putNumber(source,"MaxSrcBufferWidth",16384) &&
+            putNumber(source,"MaxSrcBufferHeight",16384) &&
+            putNumber(source,"MaxSrcRectWidth",externalPipe?pipeWidth:8192) &&
+            putNumber(source,"MaxSrcRectTotal",externalPipe?pipeWidth*pipeHeight:0) &&
+            putNumber(source,"IOMFBMaxCompressedSizeInBytes",0) &&
+            (!externalPipe || (putPipeLimit(source,"MaxSrcRectWidthForPipe",pipeWidth) &&
+                               putPipeLimit(source,"MaxSrcRectHeightForPipe",pipeHeight))) &&
+            setProperty("IOMFBMaxSrcPixels",source);
+        OSSafeReleaseNULL(source);
+        return ok;
     }
     static bool putString(OSDictionary *d,const char *key,const char *value) {
         OSString *v=OSString::withCString(value);bool ok=v && d->setObject(key,v);OSSafeReleaseNULL(v);return ok;
@@ -1186,22 +1859,28 @@ public:
     // tick (vsync=, 60 by default). What is derived: the blanking, from the CVT reduced-blanking rule for that size (a GOP display
     // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
     // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
-    bool publishDisplayAttributes(uint32_t width,uint32_t height) {
+    bool publishDisplayAttributes(uint32_t width,uint32_t height,const NativeExternalDisplayLink *link=nullptr) {
         unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
-        uint8_t timingData[80]={};
-        uint32_t hTotal=width+160,vTotal=height+23;
-        auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
-        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
-        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
-        word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
+        const uint32_t hfront=link?link->hfront:48, hsync=link?link->hsync:32, hback=link?link->hback:80;
+        const uint32_t vfront=link?link->vfront:3, vsync=link?link->vsync:6, vback=link?link->vback:14;
+        const uint32_t hTotal=width+hfront+hsync+hback, vTotal=height+vfront+vsync+vback;
+        const uint64_t pixelsPerFrame=uint64_t(hTotal)*vTotal;
+        const uint32_t clock=link?link->pixelKHz*1000:uint32_t(pixelsPerFrame*hz);
+        uint32_t timingData[20]={};
+        timingData[1]=hTotal;timingData[2]=width;timingData[3]=hsync;timingData[4]=hback;timingData[5]=hfront;
+        timingData[7]=link?!link->hlow:1;
+        timingData[9]=vTotal;timingData[10]=height;timingData[11]=vsync;timingData[12]=vback;timingData[13]=vfront;
+        timingData[14]=uint32_t((uint64_t(clock)<<16)/pixelsPerFrame);
+        timingData[15]=link && !link->vlow;
+        timingData[17]=clock;
         OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
-        OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
+        OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*scaling=OSDictionary::withCapacity(2);
         OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
         bool done=false;
         do {
-            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
+            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !scaling ||
                !colors || !timings || !timingColors)break;
             auto ident=[](OSObject *element,uint64_t id){
                 auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
@@ -1210,8 +1889,27 @@ public:
             ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
             if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
             native_legacy_ioav_timing_colors(timing,timingColors);
-            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
-               !putString(product,"ProductName","UniXNU Display"))break;
+            if(link && link->edidBytes>=128) {
+                const auto *edid=link->edid;
+                const unsigned vendor=(edid[8]<<8)|edid[9];
+                const char maker[]={char('A'-1+((vendor>>10)&31)),char('A'-1+((vendor>>5)&31)),char('A'-1+(vendor&31)),0};
+                const uint32_t code=edid[10]|(edid[11]<<8);
+                uint32_t serial=0;memcpy(&serial,edid+12,sizeof(serial));
+                char name[14]="DP Display";
+                for(unsigned offset=54;offset<=108;offset+=18) {
+                    if(edid[offset] || edid[offset+1] || edid[offset+2] || edid[offset+3]!=0xfc)continue;
+                    unsigned length=0;
+                    while(length<13 && edid[offset+5+length]>=32 && edid[offset+5+length]<127) {
+                        name[length]=edid[offset+5+length];
+                        ++length;
+                    }
+                    if(length)name[length]=0;
+                    break;
+                }
+                if(!putString(product,"ManufacturerID",maker) || !putNumber(product,"ProductID",code) ||
+                   !putNumber(product,"SerialNumber",serial) || !putString(product,"ProductName",name))break;
+            } else if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) ||
+                      !putNumber(product,"SerialNumber",0) || !putString(product,"ProductName","UniXNU Display"))break;
             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
                !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
             if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) || !attributes->setObject("ProductAttributes",product) ||
@@ -1221,24 +1919,27 @@ public:
                !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
                !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
             uint32_t pitch=0;
-            if(getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
+            if(link && link->edidBytes>=128 && link->edid[21] && link->edid[22]) {
+                if(!putNumber(attributes,"MaxHorizontalImageSize",link->edid[21]) ||
+                   !putNumber(attributes,"MaxVerticalImageSize",link->edid[22]))break;
+            } else if(!link && getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
                 // Dot pitch in dots per inch; image size in centimetres.
                 if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||
                    !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
             }
-            if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
-            if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
-               !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
-               !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
+            if(!putString(transport,"Upstream",link?"DisplayPort":"Other") || !putString(transport,"Downstream","Other"))break;
             if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
-                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+                 setProperty("TimingElements",timings) &&
+                 (link || (publishSourceLimits(false) && setProperty("IOMFBScalingLimits",scaling)));
         } while(false);
         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
-        OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
+        OSSafeReleaseNULL(transport);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
         OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
         return done;
     }
+#endif
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
     // a digitizer's kUSBContainerID string as a UUID and finds the display whose CoreDisplay container ID equals it
     // (CGXDisplayDeviceWithContainerID). CoreDisplay reads that ID (IODisplayCreateInfoDictionary, "ContainerID") from the IODisplayEDID of
@@ -1370,3 +2071,32 @@ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
 extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+static NativeLegacyDisplay *externalDisplay;
+extern "C" IOReturn native_legacy_external_publish(IOService *provider) {
+    if(!provider)return kIOReturnBadArgument;
+    auto *display=new NativeLegacyDisplay;
+    if(!display || !display->init()) {
+        OSSafeReleaseNULL(display);
+        return kIOReturnNoMemory;
+    }
+    const auto status=display->startExternal(provider);
+    if(status!=kIOReturnSuccess) {
+        display->release();
+        return status;
+    }
+    __atomic_store_n(&externalDisplay,display,__ATOMIC_RELEASE);
+    display->registerExternal();
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn native_legacy_external_connect(const NativeExternalDisplayLink *link) {
+    auto *display=__atomic_load_n(&externalDisplay,__ATOMIC_ACQUIRE);
+    return display?display->setExternalLink(link):kIOReturnNotFound;
+}
+
+extern "C" bool native_legacy_external_client(IOUserClient *client) {
+    auto *display=__atomic_load_n(&externalDisplay,__ATOMIC_ACQUIRE);
+    return display && client && client->getProvider()==display;
+}
+#endif
