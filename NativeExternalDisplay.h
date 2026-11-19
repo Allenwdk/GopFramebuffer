@@ -53,3 +53,5 @@ static inline unsigned native_dpu_wire_pages(IOMemoryDescriptor *memory, uint64_
 extern "C" IOReturn native_legacy_external_publish(IOService *);
 extern "C" IOReturn native_legacy_external_connect(const NativeExternalDisplayLink *);
 extern "C" bool native_legacy_panel_dma_left_ready();
+extern "C" IOReturn native_legacy_panel_route_dma(bool);
+extern "C" bool native_legacy_dp_debug();

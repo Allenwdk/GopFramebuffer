@@ -201,6 +201,17 @@ class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
 static bool gPanelDmaLeftReady;
+extern "C" bool native_legacy_dp_debug() {
+    static int enabled=-1;
+    int state=__atomic_load_n(&enabled,__ATOMIC_RELAXED);
+    if(state<0) {
+        unsigned mode=0;
+        state=PE_parse_boot_argn("uke-dp-debug",&mode,sizeof(mode)) && mode==1;
+        __atomic_store_n(&enabled,state,__ATOMIC_RELAXED);
+    }
+    return state!=0;
+}
+
 extern "C" bool native_legacy_panel_dma_left_ready() {
     return __atomic_load_n(&gPanelDmaLeftReady,__ATOMIC_ACQUIRE);
 }
@@ -238,7 +249,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool externalAccepting=false;
     unsigned externalFrames=0, externalRejected=0, externalFailures=0;
     const OriginalLegacySwapRequest *externalLatch=nullptr;
-    uint64_t externalCopyUs=0, externalLatchUs=0;
+    uint64_t externalCopyUs=0, externalLatchUs=0, externalLastPresented=0;
+    uint64_t externalSubmitWaitUs=0, externalFenceWaitUs=0;
+    bool externalDirectXr10=false,externalSubmitted=false;
     uint32_t externalFormat=0;
     bool externalLatchCancelled=false;
     thread_call_t externalCopyCall=nullptr;
@@ -318,7 +331,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             node=next;
         }
         messageClients(kIOMessageServicePropertyChange);
-        printf("[dp desktop] hotplug=%u id=%u listeners=%u\n",state,kExternalFramebufferID,listeners);
+        if(native_legacy_dp_debug())printf("[dp desktop] hotplug=%u id=%u listeners=%u\n",state,kExternalFramebufferID,listeners);
     }
 
     IOReturn updateExternal(const NativeExternalDisplayLink *link) {
@@ -333,7 +346,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             for(auto &entry: validated)entry=nullptr;
             stopVsync();
             publishHotplug(false);
-            printf("[dp desktop] disconnected frames=%u rejected=%u failures=%u\n",externalFrames,externalRejected,externalFailures);
+            if(native_legacy_dp_debug())printf("[dp desktop] disconnected frames=%u rejected=%u failures=%u\n",externalFrames,externalRejected,externalFailures);
             // A registered client may still query the last mode while it
             // processes disconnect. Only the live board callbacks expire.
             externalLink.owner=nullptr;
@@ -369,13 +382,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return kIOReturnNoResources;
         }
         externalFrames=externalRejected=externalFailures=0;
+        externalLastPresented=0;
         externalAccepting=true;
         announcePoweredByFirmware();
         native_legacy_set_refresh_properties(this);
         startVsync();
         printf("[dp desktop] mode=%ux%u pixel=%u edid=%u refresh=%u\n",
                width,height,link->pixelKHz,link->edidBytes,externalRefresh());
-        printf("[dp desktop] caps hotplug reload=1 scale min=1/%u max=%u\n",
+        if(native_legacy_dp_debug())printf("[dp desktop] caps hotplug reload=1 scale min=1/%u max=%u\n",
                kExternalMinScaleFraction,kExternalMaxScale);
         publishHotplug(true);
         return kIOReturnSuccess;
@@ -432,24 +446,25 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 
     IOReturn copyExternal(ExternalCopy &job) {
         const auto &frame=job.frame;
+        const bool debug=job.started!=0;
         const uint32_t width=externalLink.width,height=externalLink.height;
         if(job.source && frame.format==0x62336138 && externalLink.submitXr10) {
             const uint64_t start=frame.offset+uint64_t(frame.source.y)*frame.stride+uint64_t(frame.source.x)*4;
-            const uint64_t submitStart=nowUs();
+            const uint64_t submitStart=debug?nowUs():0;
             const auto status=externalLink.submitXr10(externalLink.owner,job.source,uint32_t(start),
                 uint32_t(frame.stride),frame.source.width,frame.source.height,
                 {frame.target.width,frame.target.height,frame.target.x,frame.target.y});
-            job.queueUs=nowUs()-submitStart;
+            if(debug)job.queueUs=nowUs()-submitStart;
             return status;
         }
         if(job.source && externalLink.submitSurface && nativeBgra(frame.format,0) &&
            frame.source.width==frame.target.width && frame.source.height==frame.target.height) {
             const uint64_t start=frame.offset+uint64_t(frame.source.y)*frame.stride+uint64_t(frame.source.x)*4;
             if(!(start&63) && !(frame.stride&63) && frame.stride<=0xffff) {
-                const uint64_t submitStart=nowUs();
+                const uint64_t submitStart=debug?nowUs():0;
                 const auto status=externalLink.submitSurface(externalLink.owner,job.source,
                     uint32_t(start),uint32_t(frame.stride),{frame.target.width,frame.target.height,frame.target.x,frame.target.y});
-                job.queueUs=nowUs()-submitStart;
+                if(debug)job.queueUs=nowUs()-submitStart;
                 return status;
             }
         }
@@ -463,14 +478,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return externalLink.submit(externalLink.owner);
         }
         auto *memory=job.source;
-        const uint64_t mapStart=nowUs();
+        const uint64_t mapStart=debug?nowUs():0;
         auto *map=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
         if(!map || !map->getVirtualAddress() || map->getLength()<memory->getLength() || map->getLength()>UINT32_MAX) {
             OSSafeReleaseNULL(map);
             return kIOReturnNoMemory;
         }
-        const uint64_t mapped=nowUs();
-        job.mapUs=mapped-mapStart;
+        const uint64_t mapped=debug?nowUs():0;
+        if(debug)job.mapUs=mapped-mapStart;
         const auto address=map->getVirtualAddress();
         const unsigned pixelBytes=frame.format==0x52476841?8:4;
         // Only synchronize the rectangle read from plane 0. The width, offset
@@ -481,10 +496,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // kernel mapping can use the same PoC maintenance in one range,
         // avoiding a physical lookup and barrier on every 4 KiB page.
         FlushPoC_DcacheRegion(address+first,unsigned(span));
-        const uint64_t invalidated=nowUs();
-        job.invalidateUs=invalidated-mapped;
+        const uint64_t invalidated=debug?nowUs():0;
+        if(debug)job.invalidateUs=invalidated-mapped;
         const auto *source=reinterpret_cast<const void *>(address+frame.offset);
-        if(frame.format==0x62336138 &&
+        if(debug && frame.format==0x62336138 &&
            (job.sequence<=6 || job.sequence%120<=1)) {
             unsigned zero=0,lit=0;
             for(unsigned y=0;y<9;++y) {
@@ -518,11 +533,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             native_legacy_external_rectangle<uint32_t>(pixels,pitch,frame.target,source,frame.stride,
                 frame.source,[](uint32_t value){return value;});
         }
-        job.blitUs=nowUs()-invalidated;
+        if(debug)job.blitUs=nowUs()-invalidated;
         map->release();
-        const uint64_t submitStart=nowUs();
+        const uint64_t submitStart=debug?nowUs():0;
         const auto result=externalLink.submit(externalLink.owner);
-        job.queueUs=nowUs()-submitStart;
+        if(debug)job.queueUs=nowUs()-submitStart;
         return result;
     }
 
@@ -530,7 +545,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         auto *display=static_cast<NativeLegacyDisplay *>(owner);
         auto &job=display->externalCopy;
         job.status=display->copyExternal(job);
-        job.finished=nowUs();
+        if(job.started)job.finished=nowUs();
         // Do not enter the framebuffer gate here. Disconnect drains the call
         // under that gate before taking the AUX session and buffers away.
         __atomic_store_n(&job.done,true,__ATOMIC_RELEASE);
@@ -549,16 +564,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!isValidated(request))return;
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+        const bool debug=native_legacy_dp_debug();
+        const uint64_t fenceStart=debug && fenceFor==request?fenceSince:0;
         if(surface && !gpuWrote(request)){transferred=true;return;}
+        if(debug) {
+            uint64_t fenceNs=0;
+            if(fenceStart)absolutetime_to_nanoseconds(mach_absolute_time()-fenceStart,&fenceNs);
+            externalFenceWaitUs=fenceNs/1000;
+            externalSubmitWaitUs=sinceValidated(request);
+        }
         externalCopy={};
-        externalCopy.sequence=externalFrames+1;
+        if(debug)externalCopy.sequence=externalFrames+1;
         if(surface) {
             auto *memory=native_legacy_surface_descriptor(surface);
             unsigned reason=0;
             if(!externalFrameLayout(request,surface,memory,externalCopy.frame,reason))return;
             memory->retain();
             externalCopy.source=memory;
-            if(!externalFrames) {
+            if(debug && !externalFrames) {
                 const auto &frame=externalCopy.frame;
                 const auto &src=frame.source;const auto &dst=frame.target;
                 printf("[dp desktop] frame layout format=%08x src=%u,%u %ux%u dst=%u,%u %ux%u offset=%llu stride=%llu\n",
@@ -568,17 +591,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         externalLatch=request;
         externalLatchCancelled=false;
         externalFormat=surface?native_legacy_surface_format(surface):0;
-        externalLatchUs=0;
-        externalCopy.started=nowUs();
+        externalSubmitted=false;
+        externalDirectXr10=externalFormat==0x62336138 && externalLink.submitXr10;
+        externalCopy.started=debug?nowUs():0;
         transferred=true;
         thread_call_enter(externalCopyCall);
-        latchTimer->setTimeoutUS(2000);
+        latchTimer->setTimeoutUS(externalDirectXr10?500:2000);
     }
 
     void pollExternal() {
         if(!externalAccepting || !externalLatch)return;
-        if(!externalLatchUs) {
-            if(!__atomic_load_n(&externalCopy.done,__ATOMIC_ACQUIRE)) {latchTimer->setTimeoutUS(2000);return;}
+        if(!externalSubmitted) {
+            if(!__atomic_load_n(&externalCopy.done,__ATOMIC_ACQUIRE)) {
+                latchTimer->setTimeoutUS(externalDirectXr10?500:2000);return;
+            }
             OSSafeReleaseNULL(externalCopy.source);
             if(externalCopy.status!=kIOReturnSuccess) {
                 if(++externalFailures<=8)printf("[dp desktop] worker copy failed status=%x\n",externalCopy.status);
@@ -586,11 +612,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 transferred=false;
                 return;
             }
-            externalLatchUs=externalCopy.finished;
-            externalCopyUs=externalCopy.finished-externalCopy.started;
+            externalSubmitted=true;
+            if(externalCopy.started) {
+                externalLatchUs=externalCopy.finished;
+                externalCopyUs=externalCopy.finished-externalCopy.started;
+            }
         }
         const auto status=externalLink.poll(externalLink.owner);
-        if(status==kIOReturnBusy) {latchTimer->setTimeoutUS(1000);return;}
+        if(status==kIOReturnBusy) {latchTimer->setTimeoutUS(externalDirectXr10?500:1000);return;}
         const auto *request=externalLatch;
         externalLatch=nullptr;
         if(status!=kIOReturnSuccess) {
@@ -602,10 +631,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             kickSwapQueue();
             return;
         }
-        if(++externalFrames<=4 || externalFrames%120==0)
-            printf("[dp desktop] presented frames=%u swap=%llu format=%08x copy_us=%llu latch_us=%llu map_us=%llu src_cache_us=%llu blit_us=%llu queue_us=%llu\n",
-                externalFrames,traceId(request),externalFormat,externalCopyUs,nowUs()-externalLatchUs,
-                externalCopy.mapUs,externalCopy.invalidateUs,externalCopy.blitUs,externalCopy.queueUs);
+        ++externalFrames;
+        if(externalCopy.started) {
+            const uint64_t presented=nowUs();
+            const uint64_t gap=externalLastPresented?presented-externalLastPresented:0;
+            externalLastPresented=presented;
+            if(externalFrames<=4 || externalFrames%120==0)
+                printf("[dp desktop] presented frames=%u swap=%llu format=%08x copy_us=%llu latch_us=%llu map_us=%llu "
+                       "src_cache_us=%llu blit_us=%llu queue_us=%llu admitted_us=%llu fence_us=%llu gap_us=%llu\n",
+                    externalFrames,traceId(request),externalFormat,externalCopyUs,presented-externalLatchUs,
+                    externalCopy.mapUs,externalCopy.invalidateUs,externalCopy.blitUs,externalCopy.queueUs,
+                    externalSubmitWaitUs,externalFenceWaitUs,gap);
+        }
         finishTransfer(request,true);
     }
 #endif
@@ -788,74 +825,258 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t panelLeftPipe=kVig[0];
     uint32_t panelFlipMask=3;
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
-    bool movePanelLeftToDma() {
-        constexpr uint32_t ctl=0x15000, vig=kVig[0], dma=0x26000;
-        constexpr uint32_t vigStage=7u, dmaStage=7u<<21;
-        constexpr uint32_t vigFetch=1u<<16, dmaFetch=1u<<1;
-        constexpr uint32_t vigFlush=1u, dmaFlush=1u<<12;
-        constexpr uint32_t commit=vigFlush|dmaFlush|(1u<<6)|(1u<<7)|(1u<<17);
-        auto read=[&](uint32_t offset){return mdp[offset/4];};
-        auto write=[&](uint32_t offset,uint32_t value){mdp[offset/4]=value;};
-        auto flush=[&] {
-            __asm__ volatile("dsb sy" ::: "memory");
-            write(kCtlFlush,commit);
-            __asm__ volatile("dsb sy" ::: "memory");
-            for(unsigned retry=0;retry<40;++retry) {
-                if(!(read(kCtlFlush)&commit))return true;
-                IOSleep(1);
+    static constexpr uint32_t kPanelCtl=0x15000,kPanelDma=0x26000;
+    static constexpr uint32_t kPanelVigStage=7u,kPanelDmaStage=7u<<21;
+    static constexpr uint32_t kPanelVigFetch=1u<<16,kPanelDmaFetch=1u<<1;
+    static constexpr uint32_t kPanelDmaFlush=1u<<12;
+    static constexpr uint32_t kPanelRouteFlush=3u|kPanelDmaFlush|(1u<<6)|(1u<<7)|(1u<<17);
+    static constexpr uint32_t kPanelMixer[]={0x44000,0x45000};
+    static constexpr uint32_t kPanelBlendOffsets[]={0x20,0x38,0x50,0x68,0x80,0x98,0xb0,0xc8,0xe0,0xf8,0x110};
+    static constexpr uint32_t kPanelSrcOrder=1u<<4;
+    static constexpr uint32_t kPanelPipeRegisters[]={0x000,0x008,0x00c,0x010,0x014,0x018,0x01c,0x020,0x024,0x028,
+        0x030,0x034,0x038,0x040,0x044,0x048,0x060,0x064,0x06c,0x070,0x074,0x078,0x100,0x104,0x108,
+        0x110,0x114,0x118,0x120,0x124,0x128,0x130,0x134,0x150,0x170,0x1bc,0x1f0};
+    uint32_t panelStage[2]={},panelFetch=0,panelRightFormatOp=0,panelBlendStage=0;
+    uint32_t panelMixerSaved[2][3]={};
+    uint32_t panelDmaSaved[sizeof(kPanelPipeRegisters)/sizeof(kPanelPipeRegisters[0])]={};
+    IOMemoryMap *panelVbif=nullptr;
+    uint32_t panelOt=0,panelMemType=0,panelQos[2][8]={};
+    bool panelRouteUncertain=false,panelDpSampled=false;
+    unsigned panelRouteFrames=0;
+
+    uint32_t readMdp(uint32_t offset) const {return mdp[offset/4];}
+    void writeMdp(uint32_t offset,uint32_t value) {mdp[offset/4]=value;}
+    static void fenceMdp() {__asm__ volatile("dsb sy" ::: "memory");}
+
+    bool commitPanelRoute() {
+        fenceMdp();
+        writeMdp(kCtlFlush,kPanelRouteFlush);
+        fenceMdp();
+        for(unsigned retry=0;retry<24;++retry) {
+            if(!(readMdp(kCtlFlush)&kPanelRouteFlush))return true;
+            IOSleep(1);
+        }
+        return false;
+    }
+
+    // Cliffs maps the borrowed DMA1 to XIN5. Carry over the active VIG0
+    // client's memory type, outstanding read limit and RT priority.
+    bool preparePanelFetch() {
+        constexpr uint32_t dmaHalt=1u<<5;
+        auto *memory=IODeviceMemory::withRange(0x0aeb0000,0x1000);
+        panelVbif=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+        OSSafeReleaseNULL(memory);
+        if(!panelVbif)return false;
+        auto *vbif=reinterpret_cast<volatile uint32_t *>(panelVbif->getVirtualAddress());
+        if(vbif[0]!=0x10000000 || (vbif[0x200/4]&dmaHalt)) {
+            OSSafeReleaseNULL(panelVbif);return false;
+        }
+        panelOt=vbif[0xb4/4]&0xff00;
+        const uint32_t newOt=(vbif[0xb0/4]&0xff)<<8;
+        if(panelOt!=newOt) {
+            vbif[0xb4/4]=(vbif[0xb4/4]&~0xff00u)|newOt;
+            vbif[0x200/4]|=dmaHalt;
+            fenceMdp();
+            unsigned retry=0;
+            for(;retry<200 && !(vbif[0x204/4]&(dmaHalt<<16));++retry)IODelay(10);
+            vbif[0x200/4]&=~dmaHalt;
+            if(retry==200) {
+                vbif[0xb4/4]=(vbif[0xb4/4]&~0xff00u)|panelOt;
+                fenceMdp();OSSafeReleaseNULL(panelVbif);return false;
             }
-            return false;
-        };
-        const uint32_t fetch=read(ctl+0xfc),left=read(ctl),right=read(ctl+4);
-        const uint32_t leftExt=read(ctl+0x40),rightExt=read(ctl+0x44);
-        // Only the measured Cliffs dual-DSI, unscaled, single-plane boot
-        // configuration can transfer ownership. Do not borrow a live DMA.
-        if(read(0)!=0xa0010000 || !(read(0x3526c)&1) || !(read(0x3626c)&1) ||
-           read(kCtlFlush) || fetch!=0x30000 || !(left&vigStage) ||
-           ((left|right)&dmaStage) || ((leftExt|rightExt)&((1u<<18)|1u)) ||
-           read(vig)!=0x08580640 || read(vig+0x00c)!=read(vig) || read(vig+0x008) ||
-           read(vig+0x030)!=0x000237ff || read(vig+0x034)!=0x03020001 ||
-           read(vig+0x038)!=0x80000000 || !read(vig+0x014) || read(dma))return false;
-        constexpr uint32_t otherControls[]={0x16000,0x17000,0x18000};
-        for(uint32_t other:otherControls)
-            if(read(other+0xfc)&(vigFetch|dmaFetch))return false;
-        for(unsigned lm=0;lm<4;++lm) {
-            if((read(ctl+0x70+lm*4)&(0xfu<<12)) ||
-               (lm>=2 && (read(ctl+lm*4)&(vigStage|dmaStage))))return false;
         }
-        constexpr uint32_t geometry[]={0x000,0x008,0x00c,0x010,0x014,0x018,0x01c,0x020,0x024,0x028,
-            0x030,0x034,0x038,0x040,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128};
-        constexpr uint32_t dmaRegisters[]={0x060,0x064,0x06c,0x070,0x074,0x078,0x170};
-        constexpr unsigned geometryCount=sizeof(geometry)/sizeof(geometry[0]);
-        uint32_t before[geometryCount],dmaBefore[sizeof(dmaRegisters)/sizeof(dmaRegisters[0])];
-        for(unsigned i=0;i<geometryCount;++i) {
-            before[i]=read(dma+geometry[i]);
-            write(dma+geometry[i],read(vig+geometry[i]));
-        }
-        const uint32_t rt[]={0xffff,0xfff0,1,read(dma+0x070)&~0xfu,0x44556666,0x00112233,0};
-        for(unsigned i=0;i<sizeof(rt)/sizeof(rt[0]);++i) {
-            dmaBefore[i]=read(dma+dmaRegisters[i]);
-            write(dma+dmaRegisters[i],rt[i]);
-        }
-        auto replaceStage=[](uint32_t stages){return (stages&~vigStage)|((stages&vigStage)<<21);};
-        write(ctl,replaceStage(left));
-        write(ctl+4,replaceStage(right));
-        write(ctl+0xfc,(fetch&~vigFetch)|dmaFetch);
-        if(!flush()) {
-            write(ctl,left);
-            write(ctl+4,right);
-            write(ctl+0xfc,fetch);
-            if(flush()) {
-                for(unsigned i=0;i<geometryCount;++i)write(dma+geometry[i],before[i]);
-                for(unsigned i=0;i<sizeof(rt)/sizeof(rt[0]);++i)write(dma+dmaRegisters[i],dmaBefore[i]);
+        constexpr unsigned fields[]={0x550,0x590};
+        constexpr uint32_t mask=7u<<20;
+        panelMemType=vbif[0x160/4]&mask;
+        vbif[0x160/4]=(vbif[0x160/4]&~mask)|((vbif[0x160/4]&7u)<<20);
+        for(unsigned table=0;table<2;++table) {
+            for(unsigned priority=0;priority<8;++priority) {
+                const unsigned index=(fields[table]+8*priority)/4;
+                const uint32_t value=vbif[index];
+                panelQos[table][priority]=value&mask;
+                vbif[index]=(value&~mask)|((value&7u)<<20);
             }
-            return false;
         }
-        panelLeftPipe=dma;
-        panelFlipMask=dmaFlush|2;
+        fenceMdp();
         return true;
     }
+
+    void restorePanelFetch() {
+        auto *vbif=reinterpret_cast<volatile uint32_t *>(panelVbif->getVirtualAddress());
+        constexpr unsigned fields[]={0x550,0x590};
+        constexpr uint32_t mask=7u<<20;
+        vbif[0xb4/4]=(vbif[0xb4/4]&~0xff00u)|panelOt;
+        vbif[0x160/4]=(vbif[0x160/4]&~mask)|panelMemType;
+        for(unsigned table=0;table<2;++table) {
+            for(unsigned priority=0;priority<8;++priority) {
+                const unsigned index=(fields[table]+8*priority)/4;
+                vbif[index]=(vbif[index]&~mask)|panelQos[table][priority];
+            }
+        }
+        fenceMdp();
+        OSSafeReleaseNULL(panelVbif);
+    }
+
+    void writePanelRoute(bool dma) {
+        // OEM _sde_crtc_set_src_split_order treats the spatial order as
+        // independent of the SSPP index. DMA1 is left even though its index
+        // is higher than VIG1. Both mixers retain the same split stage.
+        writeMdp(kVig[1]+0x038,dma?(panelRightFormatOp|kPanelSrcOrder):panelRightFormatOp);
+        for(unsigned lm=0;lm<2;++lm) {
+            const uint32_t stages=panelStage[lm];
+            const uint32_t mixer=kPanelMixer[lm];
+            const uint32_t blend=mixer+kPanelBlendOffsets[panelBlendStage-1];
+            // OEM setup_color3 and the opaque blend for a single xRGB
+            // stage over the border. Keep the mixer split/control bits.
+            writeMdp(mixer,dma?((panelMixerSaved[lm][0]&~0xfffu)|(1u<<panelBlendStage)):panelMixerSaved[lm][0]);
+            writeMdp(blend,dma?0x100:panelMixerSaved[lm][1]);
+            writeMdp(blend+4,dma?0x00ff0000:panelMixerSaved[lm][2]);
+            writeMdp(kPanelCtl+lm*4,dma?(stages&~kPanelVigStage)|((stages&kPanelVigStage)<<21):stages);
+        }
+        writeMdp(kPanelCtl+0xfc,dma?(panelFetch&~kPanelVigFetch)|kPanelDmaFetch:panelFetch);
+    }
+
+    // Sample the same latched panel framebuffer on both sides of CTL0's
+    // commit while the panel work-loop gate excludes new flips.
+    void samplePanelPixels(const char *phase) {
+        constexpr uint32_t status=1u<<9, active=1u<<8, clear=1u<<10;
+        constexpr uint32_t offsets[]={kPanelMixer[0]+0x310,kPanelMixer[1]+0x310,0x35180,0x36180};
+        uint32_t saved[4],codes[4]={};
+        unsigned armed=0,valid=0;
+        for(unsigned i=0;i<4;++i) {
+            saved[i]=readMdp(offsets[i]);
+            if(saved[i]&active)continue;
+            writeMdp(offsets[i],clear);fenceMdp();
+            writeMdp(offsets[i],0x80000101u|(i>=2?(1u<<24):0));
+            armed|=1u<<i;
+        }
+        fenceMdp();
+        for(unsigned retry=0;armed && retry<18;++retry) {
+            for(unsigned i=0;i<4;++i) {
+                if(!(armed&(1u<<i)) || (valid&(1u<<i)) || !(readMdp(offsets[i])&status))continue;
+                codes[i]=readMdp(offsets[i]+4);valid|=1u<<i;
+            }
+            if(valid==armed)break;
+            IOSleep(1);
+        }
+        for(unsigned i=0;i<4;++i) {
+            if(armed&(1u<<i))writeMdp(offsets[i],saved[i]&~(status|clear));
+        }
+        fenceMdp();
+        printf("[dp xr10] panel pixels %s valid=%x mixer=%08x/%08x intf=%08x/%08x\n",
+               phase,valid,codes[0],codes[1],codes[2],codes[3]);
+    }
+
+    bool movePanelLeftToDma() {
+        const uint32_t vig=kVig[0],dma=kPanelDma;
+        panelFetch=readMdp(kPanelCtl+0xfc);
+        panelStage[0]=readMdp(kPanelCtl);panelStage[1]=readMdp(kPanelCtl+4);
+        const uint32_t leftExt=readMdp(kPanelCtl+0x40),rightExt=readMdp(kPanelCtl+0x44);
+        const uint32_t leftStage=panelStage[0]&kPanelVigStage;
+        const uint32_t bothStages=leftStage|(leftStage<<3);
+        constexpr uint32_t border=1u<<24;
+        panelRightFormatOp=readMdp(kVig[1]+0x038);
+        // Both mixers see the source-split stage. Substitute only its left
+        // fetch client and preserve the full dual-DSI mixer and DSC state.
+        if(readMdp(0)!=0xa0010000 || !(readMdp(0x3526c)&1) || !(readMdp(0x3626c)&1) ||
+           panelFetch!=0x30000 || leftStage<2 ||
+           (panelStage[0]&~border)!=bothStages || (panelStage[1]&~border)!=bothStages ||
+           leftExt || rightExt || (panelRightFormatOp&~kPanelSrcOrder)!=0x80000000 ||
+           readMdp(vig)!=0x08580640 || readMdp(vig+0x00c)!=readMdp(vig) || readMdp(vig+0x008) ||
+           readMdp(vig+0x030)!=0x000237ff || readMdp(vig+0x034)!=0x03020001 ||
+           readMdp(vig+0x038)!=0x80000000 || !readMdp(vig+0x014))return false;
+        constexpr uint32_t otherControls[]={0x16000,0x17000,0x18000};
+        for(uint32_t ctl:otherControls)
+            if(readMdp(ctl+0xfc)&(kPanelVigFetch|kPanelDmaFetch))return false;
+        for(unsigned lm=0;lm<4;++lm) {
+            if((readMdp(kPanelCtl+0x70+lm*4)&(0xfu<<12)) ||
+               (readMdp(kPanelCtl+0xa0+lm*4)&0xfu) ||
+               (lm>=2 && (readMdp(kPanelCtl+lm*4)&(kPanelVigStage|kPanelDmaStage))))return false;
+        }
+        panelBlendStage=leftStage-1;
+        for(unsigned lm=0;lm<2;++lm) {
+            const uint32_t mixer=kPanelMixer[lm],blend=mixer+kPanelBlendOffsets[panelBlendStage-1];
+            panelMixerSaved[lm][0]=readMdp(mixer);
+            panelMixerSaved[lm][1]=readMdp(blend);
+            panelMixerSaved[lm][2]=readMdp(blend+4);
+        }
+        if(native_legacy_dp_debug())samplePanelPixels("before DMA1");
+        const uint32_t clock=readMdp(dma+0x330);
+        writeMdp(dma+0x330,clock|1);
+        fenceMdp();
+        if(!preparePanelFetch()) {
+            writeMdp(dma+0x330,clock);fenceMdp();return false;
+        }
+        for(unsigned i=0;i<sizeof(panelDmaSaved)/sizeof(panelDmaSaved[0]);++i) {
+            const uint32_t offset=kPanelPipeRegisters[i];
+            panelDmaSaved[i]=readMdp(dma+offset);
+            // The destination is an unused non-secure solo DMA rect. The
+            // live panel supplies the remaining linear fetch configuration.
+            const uint32_t value=offset==0x170?0:readMdp(vig+offset);
+            writeMdp(dma+offset,offset==0x070?value&~0xfu:value);
+        }
+        writePanelRoute(true);
+        if(!commitPanelRoute()) {
+            writePanelRoute(false);
+            if(commitPanelRoute()) {
+                for(unsigned i=0;i<sizeof(panelDmaSaved)/sizeof(panelDmaSaved[0]);++i)
+                    writeMdp(dma+kPanelPipeRegisters[i],panelDmaSaved[i]);
+                restorePanelFetch();
+            } else panelRouteUncertain=true;
+            writeMdp(dma+0x330,clock);fenceMdp();
+            return false;
+        }
+        panelLeftPipe=dma;panelFlipMask=kPanelDmaFlush|2;
+        panelRouteFrames=0;panelDpSampled=false;
+        writeMdp(dma+0x330,clock);fenceMdp();
+        if(native_legacy_dp_debug()) {
+            samplePanelRoute("DMA1");
+            samplePanelPixels("after DMA1");
+        }
+        return true;
+    }
+
+    bool restorePanelLeftToVig() {
+        const uint32_t vig=kVig[0],dma=kPanelDma;
+        if(panelLeftPipe!=dma)return true;
+        if((readMdp(kPanelCtl+0xfc)&(kPanelVigFetch|kPanelDmaFetch))!=kPanelDmaFetch ||
+           (readMdp(0x170fc)&kPanelVigFetch))return false;
+        const uint32_t clock=readMdp(vig+0x330);
+        writeMdp(vig+0x330,clock|1);
+        writeMdp(vig+0x014,readMdp(dma+0x014));
+        writeMdp(vig+0x024,readMdp(dma+0x024));
+        writePanelRoute(false);
+        if(!commitPanelRoute()) {
+            writePanelRoute(true);
+            if(!commitPanelRoute())panelRouteUncertain=true;
+            writeMdp(vig+0x330,clock);fenceMdp();
+            return false;
+        }
+        writeMdp(vig+0x330,clock);fenceMdp();
+        panelLeftPipe=vig;panelFlipMask=3;
+        const uint32_t dmaClock=readMdp(dma+0x330);
+        writeMdp(dma+0x330,dmaClock|1);fenceMdp();
+        for(unsigned i=0;i<sizeof(panelDmaSaved)/sizeof(panelDmaSaved[0]);++i)
+            writeMdp(dma+kPanelPipeRegisters[i],panelDmaSaved[i]);
+        restorePanelFetch();
+        writeMdp(dma+0x330,dmaClock);fenceMdp();
+        if(native_legacy_dp_debug())samplePanelRoute("VIG0");
+        return true;
+    }
+
+    void samplePanelRoute(const char *state) {
+        const uint32_t left=panelLeftPipe,right=kVig[1];
+        printf("[dp xr10] panel %s stage=%08x/%08x fetch=%08x flush=%08x "
+               "left=%08x/%08x right=%08x/%08x sspp=%08x/%08x mixer=%08x/%08x clk=%x/%x cdp=%x/%x "
+               "uidle=%x/%x frames=%u/%u\n",
+               state,readMdp(kPanelCtl),readMdp(kPanelCtl+4),readMdp(kPanelCtl+0xfc),readMdp(kCtlFlush),
+               readMdp(left+0x14),readMdp(left+0xa4),readMdp(right+0x14),readMdp(right+0xa4),
+               readMdp(left+0x38),readMdp(right+0x38),readMdp(kPanelMixer[0]),readMdp(kPanelMixer[1]),
+               readMdp(left+0x334),readMdp(right+0x334),readMdp(left+0x134),readMdp(right+0x134),
+               readMdp(left+0x1f0),readMdp(right+0x1f0),readMdp(0x350ac),readMdp(0x360ac));
+    }
 #endif
+
     void startDirect() {
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
@@ -872,19 +1093,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
-#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
-        unsigned dpXr10=0;PE_parse_boot_argn("uke-dp-xr10", &dpXr10,sizeof(dpXr10));
-        if(dpXr10==1) {
-            const bool moved=movePanelLeftToDma();
-            __atomic_store_n(&gPanelDmaLeftReady,moved,__ATOMIC_RELEASE);
-            printf("[dp xr10] panel DMA1 ownership=%u\n",unsigned(moved));
-        }
-#endif
+
         unsigned diag=0;PE_parse_boot_argn("sheng-diag",&diag,sizeof(diag));
         latchTraceFinalOnly=diag==2;
         directOn=true;gDirectDisplay=this;
         startFenceIrq(loop);
     }
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+    friend IOReturn native_legacy_panel_route_dma(bool);
+    IOReturn routePanelDma(bool dma) {
+        if(!directOn || panelRouteUncertain)return kIOReturnNotReady;
+        if((panelLeftPipe==kPanelDma)==dma)return kIOReturnSuccess;
+        if(latchRequest || readMdp(kCtlFlush))return kIOReturnBusy;
+        const bool routed=dma?movePanelLeftToDma():restorePanelLeftToVig();
+        __atomic_store_n(&gPanelDmaLeftReady,routed && dma,__ATOMIC_RELEASE);
+        if(!routed)printf("[dp xr10] panel route failed dma=%u uncertain=%u\n",unsigned(dma),unsigned(panelRouteUncertain));
+        return routed?kIOReturnSuccess:kIOReturnIOError;
+    }
+#endif
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
     // visible width) so the picture shows what the panel shows.
     friend void native_legacy_direct_snapshot(void);
@@ -1003,6 +1229,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // direct slot pinned until the DPU has latched that buffer.
         const bool blank = pendingSlot < 0;
         const bool latched = !(flush & panelFlipMask);
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+        if(panelLeftPipe==kPanelDma) {
+            if(!latched && native_legacy_direct[3]<=3)samplePanelRoute("panel timeout");
+            if(native_legacy_dp_debug()) {
+                if(latched && panelRouteFrames<3) {
+                    ++panelRouteFrames;
+                    samplePanelRoute("panel flip");
+                }
+                if(latched && !panelDpSampled && (readMdp(0x3426c)&1) && (readMdp(0x170fc)&kPanelVigFetch)) {
+                    panelDpSampled=true;
+                    samplePanelPixels("DP running");
+                }
+            }
+        }
+#endif
         if (!blank || latched) shownSlot = pendingSlot;
         if (blank && latched) {
             directBoot = true;
@@ -1094,7 +1335,7 @@ public:
 
     void registerExternal() {
         IOService::registerService();
-        printf("[dp desktop] connector registered id=%u state=disconnected registry=%llx\n",
+        if(native_legacy_dp_debug())printf("[dp desktop] connector registered id=%u state=disconnected registry=%llx\n",
                kExternalFramebufferID,getRegistryEntryID());
     }
 
@@ -1139,7 +1380,7 @@ public:
             auto *display=static_cast<NativeLegacyDisplay *>(owner);
             const bool ready=display->externalAccepting;
             const bool supported=mode.colorID==kDisplayColorID && mode.timingID==kDisplayTimingID;
-            printf("[dp desktop] set mode timing=%u color=%u ready=%u supported=%u\n",
+            if(!ready || !supported || native_legacy_dp_debug())printf("[dp desktop] set mode timing=%u color=%u ready=%u supported=%u\n",
                    mode.timingID,mode.colorID,ready,supported);
             if(!ready)return kIOReturnNotReady;
             if(!supported)return kIOReturnUnsupported;
@@ -1767,7 +2008,7 @@ public:
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
         if(external) {
             const auto status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);
-            printf("[dp desktop] client type=%u status=%x\n",type,status);
+            if(status!=kIOReturnSuccess || native_legacy_dp_debug())printf("[dp desktop] client type=%u status=%x\n",type,status);
             return status;
         }
 #endif
@@ -2069,6 +2310,26 @@ public:
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
 extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+extern "C" IOReturn native_legacy_panel_route_dma(bool dma) {
+    IOSimpleLock *lock=__atomic_load_n(&gFenceIrqLock,__ATOMIC_ACQUIRE);
+    if(!lock)return kIOReturnNotReady;
+    const auto state=IOSimpleLockLockDisableInterrupt(lock);
+    NativeLegacyDisplay *display=gFenceIrqOwner;
+    IOWorkLoop *loop=display?display->fenceIrqLoop:nullptr;
+    if(loop){display->retain();loop->retain();}
+    IOSimpleLockUnlockEnableInterrupt(lock,state);
+    if(!loop)return kIOReturnNotReady;
+    const IOReturn result=loop->runAction([](OSObject *owner,void *expected,void *route,void *,void *)->IOReturn {
+        auto *display=static_cast<NativeLegacyDisplay *>(owner);
+        if(display->fenceIrqLoop!=expected)return kIOReturnNotReady;
+        return display->routePanelDma(route!=nullptr);
+    },display,loop,dma?display:nullptr);
+    loop->release();display->release();
+    return result;
+}
+#endif
+
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
