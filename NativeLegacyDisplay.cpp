@@ -32,6 +32,10 @@ extern "C" void FlushPoC_DcacheRegion(vm_offset_t,unsigned);
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+#include <kern/thread.h>
+#include <sys/proc.h>
+#endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSKextLib.h>
@@ -49,6 +53,9 @@ extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
 extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+extern "C" uint32_t native_legacy_surface_id(OSObject *);
+#endif
 extern "C" void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy);
 extern "C" void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *counts,uint64_t other);
 extern "C" void native_legacy_swap_validation_observed(bool,unsigned,const void *,const void *);
@@ -73,6 +80,11 @@ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
 extern "C" {volatile uint32_t native_legacy_direct[14];}
 extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
+extern "C" bool native_adreno_scanout_fences_detail(uint32_t *,uint32_t *,uint32_t *,const uint32_t *) __attribute__((weak_import));
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+extern "C" bool native_adreno_take_scanout_fence(uint32_t,uint32_t,uint32_t,uint32_t,NativeGpuScanoutFence *) __attribute__((weak_import));
+extern "C" unsigned native_adreno_poll_scanout_fence(const NativeGpuScanoutFence *) __attribute__((weak_import));
+#endif
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -274,7 +286,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 
     bool publishExternalCapabilities() {
         OSDictionary *scaling=OSDictionary::withCapacity(2);
-        const bool ok=scaling && publishOneLayer(true) && publishSourceLimits(true) &&
+        // With XR10 direct scanout the native page buffers can retain their
+        // contents and QuartzCore can accumulate damage per buffer. Keep the
+        // assembly requirement for the conversion path and before link setup.
+        const bool ok=scaling && publishOneLayer(!externalLink.submitXr10) && publishSourceLimits(true) &&
             putNumber(scaling,"RGBLayer_MinScaleFraction",kExternalMinScaleFraction) &&
             putNumber(scaling,"RGBLayer_MaxScale",kExternalMaxScale) && setProperty("IOMFBScalingLimits",scaling) &&
             // Reload scaling on HPD. Keep QuartzCore's established format negotiation.
@@ -499,7 +514,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t invalidated=debug?nowUs():0;
         if(debug)job.invalidateUs=invalidated-mapped;
         const auto *source=reinterpret_cast<const void *>(address+frame.offset);
-        if(debug && frame.format==0x62336138 &&
+        if(job.sequence && frame.format==0x62336138 &&
            (job.sequence<=6 || job.sequence%120<=1)) {
             unsigned zero=0,lit=0;
             for(unsigned y=0;y<9;++y) {
@@ -565,9 +580,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
         const bool debug=native_legacy_dp_debug();
-        const uint64_t fenceStart=debug && fenceFor==request?fenceSince:0;
+        const bool trace=&native_gpu_trace_enabled && native_gpu_trace_enabled();
+        const bool timing=debug || trace;
+        const uint64_t fenceStart=timing && fenceFor==request?fenceSince:0;
         if(surface && !gpuWrote(request)){transferred=true;return;}
-        if(debug) {
+        if(timing) {
             uint64_t fenceNs=0;
             if(fenceStart)absolutetime_to_nanoseconds(mach_absolute_time()-fenceStart,&fenceNs);
             externalFenceWaitUs=fenceNs/1000;
@@ -593,7 +610,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         externalFormat=surface?native_legacy_surface_format(surface):0;
         externalSubmitted=false;
         externalDirectXr10=externalFormat==0x62336138 && externalLink.submitXr10;
-        externalCopy.started=debug?nowUs():0;
+        externalCopy.started=timing?nowUs():0;
         transferred=true;
         thread_call_enter(externalCopyCall);
         latchTimer->setTimeoutUS(externalDirectXr10?500:2000);
@@ -636,7 +653,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const uint64_t presented=nowUs();
             const uint64_t gap=externalLastPresented?presented-externalLastPresented:0;
             externalLastPresented=presented;
-            if(externalFrames<=4 || externalFrames%120==0)
+            if(&native_gpu_trace_enabled && native_gpu_trace_enabled()) {
+                gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(request),0,(presented-externalLatchUs)*1000,0,0,
+                              externalCopyUs,externalFenceWaitUs,externalSubmitWaitUs,gap,externalFormat,externalFrames);
+            }
+            if(native_legacy_dp_debug() && (externalFrames<=4 || externalFrames%120==0))
                 printf("[dp desktop] presented frames=%u swap=%llu format=%08x copy_us=%llu latch_us=%llu map_us=%llu "
                        "src_cache_us=%llu blit_us=%llu queue_us=%llu admitted_us=%llu fence_us=%llu gap_us=%llu\n",
                     externalFrames,traceId(request),externalFormat,externalCopyUs,presented-externalLatchUs,
@@ -664,8 +685,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     uint64_t traceRequestIds[8];
     uint64_t traceNextRequest=0;
-    uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}
+    uint64_t traceId(const OriginalLegacySwapRequest *request) {
+        if(!request)return 0;
+        for(unsigned i=0;i<8;++i)if(validated[i]==request) {
+            if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;
+            // The panel and DisplayPort instances each number their own requests.
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+            if(external)return traceRequestIds[i] | (uint64_t(1)<<32);
+#endif
+            return traceRequestIds[i];
+        }
+        return 0;
+    }
     uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+    NativeGpuScanoutFence swapFences[8];
+#endif
     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
     unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
     void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
@@ -677,8 +712,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             uint64_t physical=0;
             // Validation precedes prepare(). Only a retained direct slot owns wired pages.
             for(const auto &wired:directSlots)if(wired.surface==surface && wired.memory==memory){physical=wired.physical;break;}
+            uint64_t surfaceId=0,callerThread=0,callerPid=0;
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+            if(event==1) {
+                if(surface && surface->metaCast("IOSurface"))surfaceId=native_legacy_surface_id(surface);
+                callerThread=thread_tid(current_thread());callerPid=proc_selfpid();
+            }
+#endif
             gpuTraceEvent(GpuTraceDisplay,0,traceId(request),event,uint64_t(uintptr_t(request)),uint64_t(uintptr_t(surface)),physical,
-                          slot,shownSlot,pendingSlot,validatedCount());
+                          slot,shownSlot,pendingSlot,validatedCount(),surfaceId,callerThread,callerPid);
             if(surface && (event==1 || event==4))gpuTraceEvent(GpuTraceDisplaySurface,0,traceId(request),physical,native_legacy_surface_width(surface),
                 native_legacy_surface_height(surface),native_legacy_surface_stride(surface),native_legacy_surface_format(surface),
                 native_legacy_surface_allocation(surface),memory?memory->getLength():0);
@@ -713,10 +755,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
     }
-    void addValidated(const OriginalLegacySwapRequest *request) {
+    void addValidated(const OriginalLegacySwapRequest *request,const NativeGpuScanoutFence &producer) {
         if(isValidated(request))return;
-        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=nowUs();return;}
-        validated[0]=request;validatedAt[0]=nowUs();
+        unsigned slot=0;
+        for(unsigned i=0;i<8;++i)if(!validated[i]){slot=i;break;}
+        validated[slot]=request;
+        validatedAt[slot]=nowUs();
+        traceRequestIds[slot]=0;
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+        swapFences[slot]=producer;
+#else
+        (void)producer;
+#endif
     }
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuTraceRequest=0;
@@ -1165,17 +1215,38 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
         // Preserve the CPU-only backend when no GPU fence interface is linked.
-        if(!&native_adreno_fences_detail && !&native_adreno_fences) {
+        if(!&native_adreno_scanout_fences_detail && !&native_adreno_fences_detail && !&native_adreno_fences) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);
             clearFenceWait();return true;
         }
-        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
-            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
+        bool known=false,exact=false,exactComplete=false;
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+        if(&native_adreno_poll_scanout_fence)for(unsigned i=0;i<8;++i) {
+            auto &producer=swapFences[i];
+            if(validated[i]!=request || !producer.fence)continue;
+            const unsigned status=native_adreno_poll_scanout_fence(&producer);
+            if(!status) {
+                producer={};fenceCaptured=false;
+                break;
+            }
+            exact=known=true;
+            exactComplete=status==2;
+            submitted=producer.fence;
+            detail[2]=6;
+            break;
+        }
+#endif
+        if(!exact && &native_adreno_scanout_fences_detail)
+            known=native_adreno_scanout_fences_detail(&submitted,&retired,detail,fenceCaptured?&fenceTarget:nullptr);
+        else if(!exact && &native_adreno_fences_detail)
+            known=native_adreno_fences_detail(&submitted,&retired,detail);
+        else if(!exact)known=native_adreno_fences(&submitted,&retired);
         if(known && !fenceCaptured) {
             fenceTarget=submitted;fenceCaptured=true;
         }
-        if(known && int32_t(retired-fenceTarget)>=0) {
+        if(known && (exact?exactComplete:int32_t(retired-fenceTarget)>=0)) {
             traceGpuComplete=true;
+            if(exact)gpuTraceEvent(GpuTraceScanoutReady,0,traceId(request),fenceTarget);
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);
             if(fenceSince)note(3,-1,request);
             if(fenceSince) {
@@ -1194,7 +1265,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             native_legacy_direct[12]=native_legacy_direct[12]+1;
             fenceSlow=true;
         }
-        gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
+        // Detail 5 means a display-dependent switch was triggered. This
+        // remains a pending fence, with its own uncoalesced trace event.
+        const unsigned reason=!known?4:detail[2]==5?5:3;
+        gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),reason,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
         // Only a delivered retry qualifies the longer fallback.
         const bool irqLive=fenceIrqLoop && __atomic_load_n(&native_legacy_fence_irq_stats[2],__ATOMIC_RELAXED);
         fenceTimer->setTimeoutUS(irqLive?500:200);
@@ -1444,8 +1518,8 @@ public:
         OSDictionary *layers=OSDictionary::withCapacity(fullFrame?2:1);
         OSNumber *count=OSNumber::withNumber(1ULL,32);
         OSNumber *required=fullFrame?OSNumber::withNumber(1ULL,32):nullptr;
-        // The external path reads every pixel in the submitted rectangle and
-        // replaces the scanout buffer. Partial framebuffer updates are unsafe.
+        // A full assembled frame is requested for paths that need one. Native
+        // damage still supplies a complete surface through preserved pixels.
         const bool ok=layers && count && layers->setObject("MaxNumLayers",count) &&
             (!fullFrame || (required && layers->setObject("FullFrameRequired",required))) &&
             setProperty("IOMFBNumLayers",layers);
@@ -1766,6 +1840,7 @@ public:
         if(!activateOnlyPendingSwap(request))return false;
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
         if(external) {
+            if(&native_gpu_trace_enabled && native_gpu_trace_enabled())note(6,-1,request);
             removeValidated(request);
             IOMobileFramebufferLegacy::completeCurrentSwap();
             return true;
@@ -1952,9 +2027,28 @@ public:
                 reason=5;accepted=true;
             }
         }
+        NativeGpuScanoutFence producer{};
+#if defined(NATIVE_LEGACY_SURFACE_ID)
+        // Consume on the validation thread, before the work loop can advance
+        // the request. A different surface or a rejected swap uses no claim.
+        if(&native_adreno_take_scanout_fence) {
+            const bool direct=accepted && surface && (directOn
+#if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
+                || (external && externalLink.submitXr10)
+#endif
+            );
+            if(!native_adreno_take_scanout_fence(direct?native_legacy_surface_id(surface):0,
+                direct?native_legacy_surface_format(surface):0,
+                direct?uint32_t(native_legacy_surface_width(surface)):0,
+                direct?uint32_t(native_legacy_surface_height(surface)):0,&producer))producer={};
+        }
+#endif
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
         if(external) {
-            if(accepted)addValidated(request);
+            if(accepted) {
+                addValidated(request,producer);
+                if(&native_gpu_trace_enabled && native_gpu_trace_enabled())note(1,-1,request);
+            }
             else {
                 removeValidated(request);
                 if(++externalRejected<=8 && request) {
@@ -1982,7 +2076,7 @@ public:
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             if(!consoleReleased){consoleReleased=true;PE_initialize_console(nullptr,kPEDisableScreen);}
 #endif
-            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+            addValidated(request,producer);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
         else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
