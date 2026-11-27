@@ -460,8 +460,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void obsPath(unsigned path) {
         if(phase1){Phase1Write update;obsSet(8,path);obsInc(25+path);}
     }
-    void confirmObservedLatch() {
-        const uint64_t now=nowUs();
+    void confirmObservedLatch(uint64_t now) {
         const unsigned rate=vsyncHz?vsyncHz:native_legacy_refresh_hz();
         const unsigned hz=rate<=240?rate:0;
         obsSet(15,hz);
@@ -634,18 +633,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     const bool firstConfirm = !hasPrevConfirmedHash;
                     if(firstConfirm) recFlags |= (1u << 3);
                     const bool readErr = (pendingDigestFlags & (1u << 4)) != 0;
-                    distinct = firstConfirm || readErr || (pendingContentHash != prevConfirmedHash);
+                    distinct = !readErr && (firstConfirm || (pendingContentHash != prevConfirmedHash));
                     if(distinct) {
                         recFlags |= (1u << 0); // distinct_content
                         ++obsContentGen;
                         obsInc(35);
                         obsSet(36, obsContentGen);
-                        if(!readErr) { prevConfirmedHash = pendingContentHash; hasPrevConfirmedHash = true; }
-                    } else {
+                        prevConfirmedHash = pendingContentHash;
+                        hasPrevConfirmedHash = true;
+                    } else if(!readErr) {
                         obsInc(38);
                     }
                     obsSet(37, confirmNow);
-                    confirmObservedLatch();
+                    confirmObservedLatch(confirmNow);
                 }
             }
             if(gPhase1LatchLock && gPhase1LatchRing) {
