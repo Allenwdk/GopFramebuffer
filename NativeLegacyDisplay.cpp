@@ -7,11 +7,14 @@
 #include "OriginalLegacyFramebufferABI.h"
 #include "NativeGOPWire.h"
 #include "NativeHalfCodes.h"
+#include "NativeScanReturn.h"
+#include "NativeTimedPresent.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -143,8 +146,14 @@ static Phase1E1Record *gPhase1E1Ring = nullptr;
 static uint64_t gPhase1E1Written = 0;
 /* [0] mode, [1] total queried, [2] matched_r0, [3] matched_r1, [4] zero_writer, [5] fallback,
  * [6] contended_swaps (global>surf), [7] contended_total_us, [8] contended_max_us,
- * [9] flipped_before_global (mode=1), [10] surf_wait_total_us, [11] global_wait_total_us, [12..15] reserved. */
+ * [9] flipped_before_global (mode=1), [10] surf_wait_total_us, [11] global_wait_total_us,
+ * [12] irq_wakes, [13] timer_fallback_wakes, [14..15] reserved. */
 extern "C" { volatile uint64_t native_legacy_e1_stats[16]; }
+/* M4.8 Component B (NativeScanReturn.h): [0] checks, [1] pages handed back to Core Animation, [2] overlaps (hard gate: 0). */
+extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
+/* M4.8 Component D: 7-bin Requested_presentation lag histogram in rounded refresh periods
+ * ([0..6] = {-2, -1, 0, +1, +2, +3, 4+}, [7] = unknown). */
+extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
 
 static inline uint16_t obs5Crc12(uint64_t top36) {
     uint16_t crc = 0;
@@ -294,6 +303,9 @@ struct NativeAdrenoSurfaceFenceInfo {
 extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
 extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info) __attribute__((weak_import));
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface) __attribute__((weak_import));
+extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -440,11 +452,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(auto entry: validated)if(entry==request)return true;
         return false;
     }
-    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;traceRequestIds[i]=0;}}
+    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}
     uint64_t traceRequestIds[8];
     uint64_t traceNextRequest=0;
     uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}
     uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
+    uint64_t validatedAtMach[8];   // no initializer: mach_absolute_time() when request was validated
+    uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {
+        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedAtMach[i];
+        return 0;
+    }
     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
     unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
     void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
@@ -494,8 +511,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void addValidated(const OriginalLegacySwapRequest *request) {
         if(isValidated(request))return;
-        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=nowUs();return;}
-        validated[0]=request;validatedAt[0]=nowUs();
+        const uint64_t us=nowUs(),mt=mach_absolute_time();
+        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}
+        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;
     }
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuTraceRequest=0;
@@ -559,24 +577,135 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         lastConfirmedLatchUs=now;lastConfirmedHz=hz;
     }
-    int shownSlot=-1,pendingSlot=-1;
-    uint32_t shownStride=0;
+    int shownSlot=-1,pendingSlot=-1,stagedSlot=-1;
+    uint32_t shownStride=0,stagedStride=0;
+    // M4.8 Component A: 3-stage direct-scanout pipeline (Stage 1 shownSlot, Stage 2 pendingSlot/latchRequest,
+    // Stage 3 stagedSlot/stagedRequest pre-mapped, pre-fenced, and pre-digested in parallel with Stage 2 latch wait).
+    struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
+    Taken takenSwaps[8];   // no initializer: zero-allocated by IOKit, cleared in startDirect/cancelSwapsAfterTimeout/stop
+    uint64_t takeSeq=0;
+    uint64_t take(const OriginalLegacySwapRequest *request) {
+        for(const Taken &t:takenSwaps)if(t.request==request)return t.seq;
+        for(Taken &t:takenSwaps)if(!t.request){t={request,++takeSeq};return t.seq;}
+        takenSwaps[0]={request,++takeSeq};return takenSwaps[0].seq;
+    }
+    void untake(const OriginalLegacySwapRequest *request) {
+        for(Taken &t:takenSwaps)if(t.request==request)t={};
+    }
+    uint64_t seqOf(const OriginalLegacySwapRequest *request) const {
+        for(const Taken &t:takenSwaps)if(request && t.request==request)return t.seq;
+        return 0;
+    }
+    const OriginalLegacySwapRequest *firstUntaken() const {
+        for(const OriginalLegacySwapRequest *r=pendingSwapRequest();r;r=queuedAfter(r)) {
+            if(!seqOf(r))return r;
+        }
+        return nullptr;
+    }
+    // M4.8 Component B: Switch ScanReturn zero-tearing runtime verifier (static to keep IOKit instance/ctor lean).
+    static inline native_display::ScanReturn scanReturn;
+    static inline const char scanBlank=0;
+    void noteScanTaken(const OriginalLegacySwapRequest *request,const void *page) {
+        if(!request || seqOf(request))return;
+        const uint64_t seq=take(request);
+        scanReturn.taken(seq,page);
+    }
+    int scanSlotOf(const void *page) const {
+        if(!page || page==&scanBlank)return -1;
+        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].memory==page)return int(k);
+        return -1;
+    }
+    const char *scanReach(int entry) const {
+        if(entry<0 || entry>=int(kDirectSlots))return nullptr;
+        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)
+            return "VIG0 active IOVA scans the page";
+        if(entry==shownSlot)return "shownSlot scans the page";
+        if(entry==pendingSlot)return "pendingSlot armed for latch";
+        if(entry==stagedSlot)return "stagedSlot pre-staged for flip";
+        return nullptr;
+    }
+    void scanOverlap(const char *why,int entry,uint64_t seq) {
+        const uint32_t ovl=__atomic_fetch_add(&native_legacy_scan_return[2],1u,__ATOMIC_RELAXED);
+        if(ovl<16u) {
+            IOLog("NativeLegacyDisplay: scan return overlap #%u: %s (slot=%d seq=%llu shown=%d pending=%d staged=%d boot=%d)\n",
+                  ovl+1,why,entry,(unsigned long long)seq,shownSlot,pendingSlot,stagedSlot,directBoot?1:0);
+        }
+    }
+    void scanReturnRetired(const OriginalLegacySwapRequest *request) {
+        const uint64_t seq=seqOf(request);
+        if(!seq)return;
+        const void *back=scanReturn.retired(seq);
+        untake(request);
+        if(!back || back==&scanBlank)return;
+        __atomic_fetch_add(&native_legacy_scan_return[1],1u,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&native_legacy_scan_return[0],1u,__ATOMIC_RELAXED);
+        const int entry=scanSlotOf(back);
+        if(const char *why=scanReach(entry))scanOverlap(why,entry,seq);
+    }
     // Keep the first successful fence snapshot for this request across pending and busy polls.
+    struct E1Snapshot {
+        bool valid;
+        uint32_t globalTarget,surfTarget[2];
+        uint64_t startUs,surfReadyUs,globalReadyUs;
+        uint16_t flags;
+        uint32_t fenceWaitUs;
+    };
     const OriginalLegacySwapRequest *fenceFor=nullptr;
     uint32_t fenceTarget=0;
     uint64_t fenceSince=0;
     bool fenceCaptured=false,fenceSlow=false;
-    bool gopSurfaceFence=false;
-    bool e1HaveSurf=false,pendingE1Valid=false;
+    bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,gopTimedPresent=false,timedKickDeferred=false;
+    bool e1HaveSurf=false,fenceWatchArmed=false;
     uint32_t e1SurfTarget[2]={0,0},e1SurfEpoch=0;
     uint64_t e1StartUs=0,e1SurfReadyUs=0,e1GlobalReadyUs=0;
     uint16_t e1Flags=0;
-    uint32_t pendingE1GlobalTarget=0,pendingE1SurfTarget[2]={0,0};
-    uint64_t pendingE1StartUs=0,pendingE1SurfReadyUs=0,pendingE1GlobalReadyUs=0;
-    uint16_t pendingE1Flags=0;
+    E1Snapshot pendingE1,stagedE1;   // no initializers: zero-allocated by IOKit, explicitly assigned/cleared
+    const OriginalLegacySwapRequest *stagedRequest=nullptr;
+    bool stagedReady=false;
+    uint64_t stagedContentHash=0;
+    uint32_t stagedObs5FrameId=0,stagedFenceWaitUs=0;
+    uint8_t stagedDigestFlags=0;
+    void clearStaged() {
+        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedReady=false;
+        stagedContentHash=0;stagedObs5FrameId=0;stagedFenceWaitUs=0;stagedDigestFlags=0;
+        stagedE1={};
+    }
+    void disarmFenceWatch() {
+        if(fenceWatchArmed) {
+            fenceWatchArmed=false;
+            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
+        }
+    }
     IOTimerEventSource *fenceTimer=nullptr;
+    IOInterruptEventSource *fenceWakeSource=nullptr;
     bool directOn=false,directBoot=true;
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+    static void fenceWakeCallback(void *ctx) {
+        auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+        if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);
+    }
+    static void fenceWakeFired(OSObject *owner,IOInterruptEventSource *,int) {
+        static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);
+    }
+    bool presentNotDue(const OriginalLegacySwapRequest *request) {
+        if(!gopTimedPresent || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        uint64_t requested=0;
+        memcpy(&requested,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(requested));
+        if(!requested)return false;
+        uint64_t horizon=0;nanoseconds_to_absolutetime(1000000000ull,&horizon);
+        const uint64_t nowCont=mach_continuous_time();
+        const uint64_t nowAbs=mach_absolute_time();
+        const native_timed_present::Clock clock={nowAbs,nowCont,vsyncPllAnchor,vsyncInterval,horizon,validatedMachAt(request),false};
+        const auto d=native_timed_present::decide(requested,clock);
+        if(native_timed_present::due(d))return false;
+        timedKickDeferred=true;
+        return true;
+#else
+        (void)request;
+        return false;
+#endif
+    }
     void startDirect() {
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
@@ -595,6 +724,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
         unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
         gopSurfaceFence=(sfMode!=0);
+        unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));
+        gopDirectPipeline=(pipeMode!=0);
+        unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));
+        gopFenceIrq=(irqMode!=0);
+        if(gopFenceIrq && &native_adreno_register_display_wake) {
+            fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
+            if(fenceWakeSource) {
+                if(loop->addEventSource(fenceWakeSource)==kIOReturnSuccess) {
+                    fenceWakeSource->enable();
+                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);
+                } else {
+                    OSSafeReleaseNULL(fenceWakeSource);
+                }
+            }
+        }
+        scanReturn.reset();
+        for(auto &t:takenSwaps)t={};
+        takeSeq=0;
+        clearStaged();
+        pendingE1={};
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;gDirectDisplay=this;
     }
@@ -623,7 +772,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         int pick=-1;
         for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}
         for(unsigned k=0;k<kDirectSlots;++k) {
-            if(int(k)==shownSlot || int(k)==pendingSlot)continue;
+            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot)continue;
             if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
         }
         if(pick<0)return -1;
@@ -654,9 +803,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // A provider's failed query is not completion. Poll without blocking the display work loop;
     // a slow GPU leaves the previous frame on screen until completion or family cancellation.
     bool traceGpuComplete=false;
-    bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot) {
+    bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot=nullptr,E1Snapshot *outE1=nullptr) {
         traceGpuComplete=false;
+        if(!outE1)outE1=&pendingE1;
         if(fenceFor!=request) {
+            disarmFenceWatch();
             fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
             e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;
             e1StartUs=e1SurfReadyUs=e1GlobalReadyUs=0;e1Flags=0;
@@ -664,6 +815,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
         // Preserve the CPU-only backend when no GPU fence interface is linked.
         if(!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences) {
+            *outE1={};
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;
         }
         NativeAdrenoSurfaceFenceInfo sfi={};
@@ -713,6 +865,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
         if(ready) {
+            disarmFenceWatch();
+            if(fenceTimer)fenceTimer->cancelTimeout();
             traceGpuComplete=true;
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);
             if(fenceSince)note(3,-1,request);
@@ -744,16 +898,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                         if(diff>native_legacy_e1_stats[8])native_legacy_e1_stats[8]=diff;
                     }
                 }
-                pendingE1Valid=true;
-                pendingE1GlobalTarget=fenceTarget;
-                pendingE1SurfTarget[0]=e1SurfTarget[0];
-                pendingE1SurfTarget[1]=e1SurfTarget[1];
-                pendingE1StartUs=e1StartUs;
-                pendingE1SurfReadyUs=e1SurfReadyUs;
-                pendingE1GlobalReadyUs=e1GlobalReadyUs;
-                pendingE1Flags=f;
+                outE1->valid=true;
+                outE1->globalTarget=fenceTarget;
+                outE1->surfTarget[0]=e1SurfTarget[0];
+                outE1->surfTarget[1]=e1SurfTarget[1];
+                outE1->startUs=e1StartUs;
+                outE1->surfReadyUs=e1SurfReadyUs;
+                outE1->globalReadyUs=e1GlobalReadyUs;
+                outE1->flags=f;
+                outE1->fenceWaitUs=lastFenceWaitUs;
             } else {
-                pendingE1Valid=false;
+                *outE1={};
+                outE1->fenceWaitUs=lastFenceWaitUs;
             }
             fenceFor=nullptr;return true;
         }
@@ -765,11 +921,120 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             fenceSlow=true;
         }
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
-        fenceTimer->setTimeoutUS(200);
+        const bool useIrq=gopFenceIrq && known && fenceCaptured && fenceWakeSource && &native_adreno_arm_display_watch;
+        if(useIrq) {
+            const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
+            fenceWatchArmed=true;
+            native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
+            fenceTimer->setTimeoutUS(2000);
+        } else {
+            fenceTimer->setTimeoutUS(200);
+        }
         return false;
     }
-    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
-    void fenceTick() {transferred=false;kickSwapQueue();}
+    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick(false);}
+    void fenceTick(bool fromIrq=false) {
+        if(!fenceFor && !stagedRequest && !transferred)return;
+        if(fromIrq) {
+            if(fenceTimer)fenceTimer->cancelTimeout();
+            fenceWatchArmed=false;
+            if(fenceFor)native_legacy_e1_stats[12]=native_legacy_e1_stats[12]+1;
+        } else if(fenceWatchArmed) {
+            fenceWatchArmed=false;
+            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
+            if(fenceFor)native_legacy_e1_stats[13]=native_legacy_e1_stats[13]+1;
+        }
+        if(stagedRequest && !stagedReady) {
+            advanceStagedFence();
+            return;
+        }
+        if(!latchRequest && !stagedRequest) {
+            transferred=false;
+            kickSwapQueue();
+        }
+    }
+    void flipStagedNow() {
+        if(!stagedRequest || stagedSlot<0)return;
+        if(stagedRequest!=pendingSwapRequest()) {
+            untake(stagedRequest);
+            clearStaged();
+            transferred=false;
+            kickSwapQueue();
+            return;
+        }
+        const OriginalLegacySwapRequest *request=stagedRequest;
+        const int slot=stagedSlot;
+        const uint32_t stride=stagedStride;
+        if(phase1) {
+            pendingContentHash=stagedContentHash;
+            pendingObs5FrameId=stagedObs5FrameId;
+            pendingDigestFlags=stagedDigestFlags;
+            pendingFlipSubmitUs=nowUs();
+            pendingFenceWaitUs=stagedFenceWaitUs;
+        }
+        pendingE1=stagedE1;
+        clearStaged();
+        native_legacy_swap_stage(1);
+        flip(directSlots[slot].iova,stride);directBoot=false;
+        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+        if(phase1) {
+            Phase1Write update;
+            if(obsGet(5)!=stride) {
+                if(obsGet(5))obsInc(9);
+                obsSet(5,stride);
+            }
+            obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;
+            for(unsigned i=0;i<8;++i)
+                if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}
+        }
+        stat(9);note(4,slot,request);noteFlipDelay(request);
+        shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
+        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(gopVsyncPll?150:500);
+        if(gopDirectPipeline)tryStageNext();
+    }
+    void advanceStagedFence() {
+        if(!stagedRequest || stagedSlot<0 || stagedReady)return;
+        if(!gpuWrote(stagedRequest,&directSlots[stagedSlot],&stagedE1))return;
+        stagedFenceWaitUs=lastFenceWaitUs;
+        if(phase1) {
+            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            bool obs5Valid=false,readErr=false;
+            sampleSurfaceDigest(directSlots[stagedSlot].memory,stagedStride,width,height,
+                                &stagedContentHash,&stagedObs5FrameId,&obs5Valid,&readErr);
+            stagedDigestFlags=(uint8_t)((readErr?(1u<<4):0u)|(obs5Valid?(1u<<5):0u));
+        }
+        stagedReady=true;
+        if(!latchRequest)flipStagedNow();
+    }
+    void tryStageNext() {
+        if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
+        if(!logicalPM || !bootMapping || !primary)return;
+        const OriginalLegacySwapRequest *next=firstUntaken();
+        if(!next || !isValidated(next))return;
+        if(presentNotDue(next))return;
+        OSObject *surface=nullptr;
+        memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));
+        if(!surface || !surface->metaCast("IOSurface"))return;
+        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        const uint64_t sourceStride=native_legacy_surface_stride(surface);
+        const uint64_t allocation=native_legacy_surface_allocation(surface);
+        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+           !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+           !nativeBgra(format,planes))return;
+        const int slot=directSlot(surface,memory);
+        if(slot<0 || slot==shownSlot || slot==pendingSlot)return;
+        noteSurface(surface,memory);
+        stagedRequest=next;
+        stagedSlot=slot;
+        stagedStride=uint32_t(sourceStride);
+        stagedReady=false;
+        stagedE1={};
+        noteScanTaken(next,directSlots[slot].memory);
+        advanceStagedFence();
+    }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
     void latchTick() {
         if(!latchRequest)return;
@@ -781,6 +1046,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(pending && !late){latchTimer->setTimeoutUS(gopVsyncPll?150:500);return;}
         if(gopVsyncPll && !pending && !late)vsyncPllAnchor=latchNow;
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(!pending) {
+            uint64_t requested=0;
+            memcpy(&requested,reinterpret_cast<const unsigned char *>(latchRequest)+kRequestSwapInfoA,sizeof(requested));
+            const uint64_t nowCont=mach_continuous_time();
+            const uint64_t nowAbs=mach_absolute_time();
+            const uint64_t shownCont=native_timed_present::continuousTime(latchNow,nowAbs,nowCont);
+            const unsigned bin=native_timed_present::lagBin(requested,shownCont,vsyncInterval);
+            __atomic_fetch_add(&native_legacy_frame_lag[bin],1u,__ATOMIC_RELAXED);
+        }
+#endif
         if(phase1) {
             const uint64_t confirmNow = nowUs();
             const unsigned rate = vsyncHz ? vsyncHz : native_legacy_refresh_hz();
@@ -830,24 +1106,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 gPhase1LatchRing[gPhase1LatchWritten % kPhase1LatchRingCap] = rec;
                 ++gPhase1LatchWritten;
                 const uint64_t dropped = gPhase1LatchWritten > kPhase1LatchRingCap ? gPhase1LatchWritten - kPhase1LatchRingCap : 0;
-                if(gPhase1E1Ring && pendingE1Valid) {
+                if(gPhase1E1Ring && pendingE1.valid) {
                     Phase1E1Record e1 = {};
                     e1.flip_submit_us = pendingFlipSubmitUs;
                     e1.flush_cleared_us = confirmNow;
                     e1.validated_delta_us = (obsValidatedUs && pendingFlipSubmitUs >= obsValidatedUs)
                         ? (uint32_t)((pendingFlipSubmitUs - obsValidatedUs) > 0xffffffffull ? 0xffffffffu : (pendingFlipSubmitUs - obsValidatedUs)) : 0;
-                    e1.fence_start_delta_us = (pendingE1StartUs && pendingFlipSubmitUs >= pendingE1StartUs)
-                        ? (uint32_t)((pendingFlipSubmitUs - pendingE1StartUs) > 0xffffffffull ? 0xffffffffu : (pendingFlipSubmitUs - pendingE1StartUs)) : 0;
-                    e1.surf_wait_us = (pendingE1SurfReadyUs >= pendingE1StartUs)
-                        ? (uint32_t)((pendingE1SurfReadyUs - pendingE1StartUs) > 0xffffffffull ? 0xffffffffu : (pendingE1SurfReadyUs - pendingE1StartUs)) : 0;
-                    e1.global_wait_us = pendingE1GlobalReadyUs
-                        ? (uint32_t)((pendingE1GlobalReadyUs >= pendingE1StartUs)
-                            ? ((pendingE1GlobalReadyUs - pendingE1StartUs) > 0xffffffffull ? 0xffffffffu : (pendingE1GlobalReadyUs - pendingE1StartUs)) : 0)
+                    e1.fence_start_delta_us = (pendingE1.startUs && pendingFlipSubmitUs >= pendingE1.startUs)
+                        ? (uint32_t)((pendingFlipSubmitUs - pendingE1.startUs) > 0xffffffffull ? 0xffffffffu : (pendingFlipSubmitUs - pendingE1.startUs)) : 0;
+                    e1.surf_wait_us = (pendingE1.surfReadyUs >= pendingE1.startUs)
+                        ? (uint32_t)((pendingE1.surfReadyUs - pendingE1.startUs) > 0xffffffffull ? 0xffffffffu : (pendingE1.surfReadyUs - pendingE1.startUs)) : 0;
+                    e1.global_wait_us = pendingE1.globalReadyUs
+                        ? (uint32_t)((pendingE1.globalReadyUs >= pendingE1.startUs)
+                            ? ((pendingE1.globalReadyUs - pendingE1.startUs) > 0xffffffffull ? 0xffffffffu : (pendingE1.globalReadyUs - pendingE1.startUs)) : 0)
                         : 0xffffffffu;
-                    e1.global_target = pendingE1GlobalTarget;
-                    e1.surf_target0 = pendingE1SurfTarget[0];
-                    e1.surf_target1 = pendingE1SurfTarget[1];
-                    e1.flags = (uint16_t)(pendingE1Flags | (pending ? (1u << 7) : 0u));
+                    e1.global_target = pendingE1.globalTarget;
+                    e1.surf_target0 = pendingE1.surfTarget[0];
+                    e1.surf_target1 = pendingE1.surfTarget[1];
+                    e1.flags = (uint16_t)(pendingE1.flags | (pending ? (1u << 7) : 0u));
                     e1.slot = (pendingSlot >= 0 && pendingSlot < 255) ? (uint16_t)pendingSlot : 0xFFFFu;
                     gPhase1E1Ring[gPhase1E1Written % kPhase1E1RingCap] = e1;
                     ++gPhase1E1Written;
@@ -855,7 +1131,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 IOLockUnlock(gPhase1LatchLock);
                 obsSet(39, dropped);
             }
-            pendingE1Valid = false;
+            pendingE1 = {};
         }
         const uint32_t us=uint32_t(ns/1000);
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
@@ -863,7 +1139,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         shownSlot=pendingSlot;pendingSlot=-1;
         stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
-        finishTransfer(request,true,pending?0:latchNow);
+        if(!retireSwap(request,true,pending?0:latchNow))return;
+        if(stagedRequest) {
+            if(stagedReady) {
+                flipStagedNow();
+            }
+            // Else stagedRequest is actively fencing: preserve fenceTarget/e1SurfTarget/fenceSince untouched;
+            // fenceTick() will call flipStagedNow() the instant GPU work completes.
+            return;
+        }
+        transferred=false;
+        timedKickDeferred=false;
+        kickSwapQueue();
     }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
     void directToBoot() {
@@ -912,6 +1199,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
     }
     void startVsync() {
         unsigned hz=native_legacy_refresh_hz();
@@ -949,17 +1237,26 @@ public:
     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
         stopVsync();
-        transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
+        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        gpuRequest=nullptr;gpuRetired=false;
         // The timer and cancellation must take ownership of a request on the same work loop.
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             auto *d=static_cast<NativeLegacyDisplay *>(owner);
+            d->disarmFenceWatch();
             d->directToBoot();
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
-            d->latchRequest=nullptr;d->pendingSlot=-1;
+            d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
+            d->clearStaged();
+            for(auto &tk:d->takenSwaps)tk={};
+            d->scanReturn.reset();
+            d->fenceFor=nullptr;d->fenceTarget=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceSlow=false;d->traceGpuComplete=false;
+            d->timedKickDeferred=false;
             return kIOReturnSuccess;
         };
         if(auto *loop=getWorkLoop())loop->runAction(revoke,this);
         else revoke(this,nullptr,nullptr,nullptr,nullptr);
+        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
+        if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
         directOn=false;
@@ -991,6 +1288,8 @@ public:
         publishOneLayer();
         unsigned pllMode=1;PE_parse_boot_argn("gop-vsync-pll",&pllMode,sizeof(pllMode));
         gopVsyncPll=(pllMode!=0);
+        unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
+        gopTimedPresent=(tpMode!=0);
         startVsync();startDirect();return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
@@ -1085,9 +1384,16 @@ public:
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
         stat(1);
         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
-        if(transferred){stat(2);return;}
+        if(transferred) {
+            if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
+                tryStageNext();
+                return;
+            }
+            stat(2);return;
+        }
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request)){stat(4);return;}
+        if(presentNotDue(request))return;
         // This bounded first-frame transfer preserves the original queue's
         // resource ownership. Separately gated retirement follows the copy;
         // neither path signals a hardware fence, announces a vblank or
@@ -1109,6 +1415,7 @@ public:
             }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             directToBoot();
+            noteScanTaken(request,&scanBlank);
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
@@ -1171,7 +1478,7 @@ public:
         }
         if(directOn && !half && !gpuBypass && !latchRequest) {
             const int slot=directSlot(surface,memory);
-            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}
+            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
                 if(phase1) {
                     bool obs5Valid=false, readErr=false;
@@ -1181,6 +1488,7 @@ public:
                     pendingFlipSubmitUs = nowUs();
                     pendingFenceWaitUs = lastFenceWaitUs;
                 }
+                noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
@@ -1193,11 +1501,13 @@ public:
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();latchTimer->setTimeoutUS(gopVsyncPll?150:500);
+                if(gopDirectPipeline)tryStageNext();
                 return;
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
         directToBoot();
+        noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
@@ -1304,9 +1614,24 @@ public:
         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
         if(!(retire==1 || cpuPresent==1 || force))return false;
         if(!activateOnlyPendingSwap(request))return false;
+        scanReturnRetired(request);
         stat(11);note(6,-1,request);
         removeValidated(request);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        // Verified against macOS 26C5035r IOMobileFramebuffer.framework: _iomfb_SwapSetTimestamps converts
+        // Requested_presentation abs->cont via _kern_ingest_timestamp (0x1b5edca10), and _FrameInfoNotifyFunc
+        // (0x1b5ee0b28) -> _adjust_ni_timestamp (0x1b5edfedc) -> _kern_egest_timestamp (0x1b5edca54) converts
+        // Presentation_time & Requested_presentation cont->abs (matching SwitchFrameInfo.h:10-13).
+        if(confirmedTime) {
+            const uint64_t nowCont=mach_continuous_time();
+            const uint64_t nowAbs=mach_absolute_time();
+            pendingSwapTime=native_timed_present::continuousTime(confirmedTime,nowAbs,nowCont);
+        } else {
+            pendingSwapTime=0;
+        }
+#else
         pendingSwapTime=confirmedTime;
+#endif
         IOMobileFramebufferLegacy::completeCurrentSwap();
         pendingSwapTime=0;
         native_legacy_retirement_observed(this);
@@ -1329,10 +1654,17 @@ public:
     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
     bool cancelSwapsAfterTimeout() override {
         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+        disarmFenceWatch();
         if(fenceTimer)fenceTimer->cancelTimeout();
+        if(latchTimer)latchTimer->cancelTimeout();
+        if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
+        clearStaged();
+        for(auto &tk:takenSwaps)tk={};
+        scanReturn.reset();
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
-        for(auto &entry: validated)entry=nullptr;
-        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;
+        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
         // true. The virtual-machine display answers false, as a display with no timing generator does.
