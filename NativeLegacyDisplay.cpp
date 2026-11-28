@@ -513,9 +513,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the
     // client queue (kLegacyVsyncClients) never changes while the sender walks it.
     IOTimerEventSource *vsyncTimer=nullptr;
-    uint64_t vsyncInterval=0,vsyncNext=0;
+    uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
     unsigned vsyncHz=0;
-    bool vsyncArmed=false;
+    bool vsyncArmed=false,gopVsyncPll=false;
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
@@ -593,8 +593,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
-        unsigned sfMode=0;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
-        gopSurfaceFence=(sfMode==1);
+        unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
+        gopSurfaceFence=(sfMode!=0);
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;gDirectDisplay=this;
     }
@@ -778,7 +778,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t flush=mdp[kCtlFlush/4];
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;
-        if(pending && !late){latchTimer->setTimeoutUS(500);return;}
+        if(pending && !late){latchTimer->setTimeoutUS(gopVsyncPll?150:500);return;}
+        if(gopVsyncPll && !pending && !late)vsyncPllAnchor=latchNow;
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
         if(phase1) {
             const uint64_t confirmNow = nowUs();
@@ -867,6 +868,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
     void directToBoot() {
         if(!directOn || directBoot)return;
+        vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
         flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
@@ -891,6 +893,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_vsync_observed(1,vsyncHz);
         vsyncNext+=vsyncInterval;
         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
+           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
+            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
+            if(rem<=vsyncInterval/2) {
+                uint64_t step=rem/2;
+                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;
+                const uint64_t minNext=now+vsyncInterval/2;
+                if(vsyncNext>minNext) {
+                    const uint64_t avail=vsyncNext-minNext;
+                    if(step>avail)step=avail;
+                    vsyncNext-=step;
+                }
+            } else {
+                uint64_t step=(vsyncInterval-rem)/2;
+                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;
+                vsyncNext+=step;
+            }
+        }
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
     }
     void startVsync() {
@@ -902,6 +922,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!timer)return;
         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
+        nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
+        if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
         // A client may already have registered: arm under the gate, like the registration does.
         loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
@@ -912,7 +934,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!vsyncTimer)return;
         vsyncTimer->cancelTimeout();
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
-        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
+        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;vsyncPllAnchor=0;
     }
 public:
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
@@ -967,6 +989,8 @@ public:
             obsSet(0,3);
         }
         publishOneLayer();
+        unsigned pllMode=1;PE_parse_boot_argn("gop-vsync-pll",&pllMode,sizeof(pllMode));
+        gopVsyncPll=(pllMode!=0);
         startVsync();startDirect();return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
@@ -1168,7 +1192,7 @@ public:
                 }
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
-                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
+                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(gopVsyncPll?150:500);
                 return;
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
