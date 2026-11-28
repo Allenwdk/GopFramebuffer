@@ -7,6 +7,7 @@
 #include "OriginalLegacyFramebufferABI.h"
 #include "NativeGOPWire.h"
 #include "NativeHalfCodes.h"
+#include "NativeLatchSchedule.h"
 #include "NativeScanReturn.h"
 #include "NativeTimedPresent.h"
 #include <IOKit/IOLib.h>
@@ -154,6 +155,8 @@ extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
 /* M4.8 Component D: 7-bin Requested_presentation lag histogram in rounded refresh periods
  * ([0..6] = {-2, -1, 0, +1, +2, +3, 4+}, [7] = unknown). */
 extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
+/* Wave 3 R3-1 (2-stage PLL-aware latchTimer): [0] coarse_sleeps, [1] fine_polls, [2] coarse_overshoots. */
+extern "C" { volatile uint64_t native_legacy_latch_stats[3]; }
 
 static inline uint16_t obs5Crc12(uint64_t top36) {
     uint16_t crc = 0;
@@ -532,8 +535,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // client queue (kLegacyVsyncClients) never changes while the sender walks it.
     IOTimerEventSource *vsyncTimer=nullptr;
     uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
+    uint64_t latchLeadAbs=0,latchPollAbs=0;
+    uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
     unsigned vsyncHz=0;
-    bool vsyncArmed=false,gopVsyncPll=false;
+    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
@@ -744,6 +749,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         takeSeq=0;
         clearStaged();
         pendingE1={};
+        latchCoarseWake=false;
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;gDirectDisplay=this;
     }
@@ -989,7 +995,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         stat(9);note(4,slot,request);noteFlipDelay(request);
         shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
-        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(gopVsyncPll?150:500);
+        latchStart=mach_absolute_time();armLatchTimer(true);
         if(gopDirectPipeline)tryStageNext();
     }
     void advanceStagedFence() {
@@ -1035,6 +1041,38 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         noteScanTaken(next,directSlots[slot].memory);
         advanceStagedFence();
     }
+    void armLatchTimer(bool initial) {
+        if(!latchTimer)return;
+        if(!gopVsyncPll) {
+            latchCoarseWake=false;
+            latchTimer->setTimeoutUS(500);
+            return;
+        }
+        const uint64_t now=mach_absolute_time();
+        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs};
+        const native_latch::Plan plan=native_latch::planArm(cfg,vsyncPllAnchor,now,initial);
+        latchCoarseWake=plan.coarseWake;
+        switch(plan.mode) {
+        case native_latch::Mode::LegacyTimeout500US:
+            latchTimer->setTimeoutUS(500);
+            break;
+        case native_latch::Mode::CoarseWakeAt:
+            ++latchCoarseSleeps;
+            __atomic_store_n(&native_legacy_latch_stats[0],latchCoarseSleeps,__ATOMIC_RELAXED);
+            latchTimer->wakeAtTime(plan.deadline);
+            break;
+        case native_latch::Mode::FineWakeAt:
+            ++latchFinePolls;
+            __atomic_store_n(&native_legacy_latch_stats[1],latchFinePolls,__ATOMIC_RELAXED);
+            latchTimer->wakeAtTime(plan.deadline);
+            break;
+        case native_latch::Mode::FineTimeout150US:
+            ++latchFinePolls;
+            __atomic_store_n(&native_legacy_latch_stats[1],latchFinePolls,__ATOMIC_RELAXED);
+            latchTimer->setTimeoutUS(150);
+            break;
+        }
+    }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
     void latchTick() {
         if(!latchRequest)return;
@@ -1043,8 +1081,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t flush=mdp[kCtlFlush/4];
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;
-        if(pending && !late){latchTimer->setTimeoutUS(gopVsyncPll?150:500);return;}
-        if(gopVsyncPll && !pending && !late)vsyncPllAnchor=latchNow;
+        if(pending && !late){armLatchTimer(false);return;}
+        if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
+            ++latchCoarseOvershoots;
+            __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
+        }
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(!pending) {
@@ -1154,7 +1195,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
     void directToBoot() {
+        latchCoarseWake=false;
         if(!directOn || directBoot)return;
+        if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
         flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
@@ -1211,6 +1254,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
         nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
+        nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
+        nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
         // A client may already have registered: arm under the gate, like the registration does.
@@ -1219,10 +1264,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         },this);
     }
     void stopVsync() {
+        if(latchTimer)latchTimer->cancelTimeout();
+        vsyncPllAnchor=0;latchCoarseWake=false;
         if(!vsyncTimer)return;
         vsyncTimer->cancelTimeout();
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
-        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;vsyncPllAnchor=0;
+        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
     }
 public:
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
@@ -1246,6 +1293,7 @@ public:
             d->directToBoot();
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
             d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
+            d->vsyncPllAnchor=0;d->latchCoarseWake=false;
             d->clearStaged();
             for(auto &tk:d->takenSwaps)tk={};
             d->scanReturn.reset();
@@ -1259,6 +1307,7 @@ public:
         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+        vsyncPllAnchor=0;latchCoarseWake=false;
         directOn=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
@@ -1288,6 +1337,8 @@ public:
         publishOneLayer();
         unsigned pllMode=1;PE_parse_boot_argn("gop-vsync-pll",&pllMode,sizeof(pllMode));
         gopVsyncPll=(pllMode!=0);
+        unsigned latch2Stage=1;PE_parse_boot_argn("gop-latch-2stage",&latch2Stage,sizeof(latch2Stage));
+        gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
         gopTimedPresent=(tpMode!=0);
         startVsync();startDirect();return true;
@@ -1500,7 +1551,7 @@ public:
                 }
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
-                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(gopVsyncPll?150:500);
+                latchStart=mach_absolute_time();armLatchTimer(true);
                 if(gopDirectPipeline)tryStageNext();
                 return;
             }
@@ -1659,6 +1710,7 @@ public:
         if(latchTimer)latchTimer->cancelTimeout();
         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
         latchRequest=nullptr;pendingSlot=-1;pendingE1={};
+        vsyncPllAnchor=0;latchCoarseWake=false;
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
         scanReturn.reset();
