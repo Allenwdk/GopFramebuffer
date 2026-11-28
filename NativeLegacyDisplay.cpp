@@ -230,6 +230,10 @@ extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __
 // [9] flips, [10] latches, [11] retires, [12] validation to flip over 100 ms, [13] the longest (us), [14] their total (us), [15] most swaps
 // validated and not yet retired.
 extern "C" {volatile uint64_t native_legacy_center_half[2];}
+// C2 type-3 telemetry: [0] supportedFrameInfo calls, [1] setNotifyTagMaskGated calls, [2] (type<<32)|mask,
+// [3] collectCompletionReports accepted, [4] collect with words[0]!=0, [5] doSwapInfoNotify calls,
+// [6] last non-zero doSwapInfoNotify IOReturn, [7] doSwapInfoNotify with words[0]!=0.
+extern "C" {volatile uint64_t native_legacy_c2_stats[8];}
 extern "C" {volatile uint64_t (*native_legacy_ring)[2]=nullptr;volatile uint32_t native_legacy_ring_cap=0;volatile uint32_t native_legacy_ring_count;volatile uint64_t native_legacy_snap[64][2];volatile uint32_t native_legacy_snap_count;volatile uint32_t native_legacy_swapstat[16];}
 // What the compositor presents and where each frame goes: swaps accepted with [0] plain 'BGRA', [1] one-plane compressed '&BGA', [2] half-float
 // 'RGhA'; [3] swaps refused for the surface's format and [4] that format (the last one); frames [5] the display pipes fetch themselves (8-bit
@@ -1157,6 +1161,8 @@ public:
         info={};info.swapID=swapID;
         if(legacySwapTimeEnabled()) info.words[0]=pendingSwapTime;
         else memcpy(&info.words[0],self+kLegacySwapInfoTime,8);
+        native_legacy_c2_stats[3]=native_legacy_c2_stats[3]+1;
+        if(info.words[0])native_legacy_c2_stats[4]=native_legacy_c2_stats[4]+1;
         memcpy(&info.words[2],swap+kRequestSwapInfoA,8);
         uint32_t second=0;memcpy(&second,swap+kRequestSwapInfoB,4);info.words[3]=second;
         uint16_t held=0;memcpy(&held,self+kLegacySwapInfoHeld,2);
@@ -1187,12 +1193,17 @@ public:
             if(need==2){args[count++]=uint32_t(value);args[count++]=value>>32;}
             else args[count++]=value;
         }
-        if(info->words[0])memcpy(r+kNotifyLastTime,&info->words[0],8);
-        return nativeSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncReference),kIOReturnSuccess,args,count,
-                                     kIOUserNotifyOptionCanDrop);
+        native_legacy_c2_stats[5]=native_legacy_c2_stats[5]+1;
+        if(info->words[0]){native_legacy_c2_stats[7]=native_legacy_c2_stats[7]+1;memcpy(r+kNotifyLastTime,&info->words[0],8);}
+        const IOReturn sendErr=nativeSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncReference),kIOReturnSuccess,args,count,
+                                                     kIOUserNotifyOptionCanDrop);
+        if(sendErr)native_legacy_c2_stats[6]=(uint32_t)sendErr;
+        return sendErr;
     }
     // Swap info notifications (type 3) keep their word mask in the request; the display has no other notification type.
     IOReturn setNotifyTagMaskGated(uint32_t type,void *request,uint32_t mask) override {
+        native_legacy_c2_stats[1]=native_legacy_c2_stats[1]+1;
+        native_legacy_c2_stats[2]=((uint64_t)type<<32)|mask;
         if(type!=3)return kIOReturnBadArgument;
         memcpy(static_cast<unsigned char *>(request)+kNotifyMask,&mask,4);return kIOReturnSuccess;
     }
@@ -1302,6 +1313,7 @@ public:
     // Selector 74 enumerates optional frame-info trace keys, not display
     // modes. This backend implements no trace-key subscription contract.
     IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {
+        native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;
         if(!count || !key || !mask)return kIOReturnBadArgument;
         *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
     }
