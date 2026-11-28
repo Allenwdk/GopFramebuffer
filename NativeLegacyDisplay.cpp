@@ -118,10 +118,33 @@ struct Phase1DisplayLatchRecord {
 };
 static_assert(sizeof(Phase1DisplayLatchRecord) == 48, "P1DISP01 record must be 48B");
 
-static constexpr uint32_t kPhase1LatchRingCap = 8192;
+static constexpr uint32_t kPhase1LatchRingCap = 32768;
 static IOLock *gPhase1LatchLock = nullptr;
 static Phase1DisplayLatchRecord *gPhase1LatchRing = nullptr;
 static uint64_t gPhase1LatchWritten = 0;
+
+/* OPT-E1: per-swap shadow fence telemetry (P1E10001, 48 B/record, 8192 cap = 384 KiB). */
+struct Phase1E1Record {
+    uint64_t flip_submit_us;
+    uint64_t flush_cleared_us;
+    uint32_t validated_delta_us;   /* flip_submit_us - validated_us */
+    uint32_t fence_start_delta_us; /* flip_submit_us - fence_start_us */
+    uint32_t surf_wait_us;         /* surf_ready_us - fence_start_us */
+    uint32_t global_wait_us;       /* global_ready_us - fence_start_us (UINT32_MAX if still pending at flip) */
+    uint32_t global_target;
+    uint32_t surf_target0;
+    uint32_t surf_target1;
+    uint16_t flags;                /* bit0 fallback, bit1 r0, bit2 r1, bit3 preempt, bit4 epoch_fb, bit5 global_pending_at_flip, bit6 mode_on, bit7 pending_latch_timeout */
+    uint16_t slot;
+};
+static_assert(sizeof(Phase1E1Record) == 48, "P1E10001 record must be 48B");
+static constexpr uint32_t kPhase1E1RingCap = 8192;
+static Phase1E1Record *gPhase1E1Ring = nullptr;
+static uint64_t gPhase1E1Written = 0;
+/* [0] mode, [1] total queried, [2] matched_r0, [3] matched_r1, [4] zero_writer, [5] fallback,
+ * [6] contended_swaps (global>surf), [7] contended_total_us, [8] contended_max_us,
+ * [9] flipped_before_global (mode=1), [10] surf_wait_total_us, [11] global_wait_total_us, [12..15] reserved. */
+extern "C" { volatile uint64_t native_legacy_e1_stats[16]; }
 
 static inline uint16_t obs5Crc12(uint64_t top36) {
     uint16_t crc = 0;
@@ -182,14 +205,30 @@ static void sampleSurfaceDigest(IOMemoryDescriptor *memory, uint64_t stride, uin
         if (memory->readBytes(off, chunk, 8) != 8) { *outReadErr = true; return; }
         feed(chunk, 8);
     }
-    // 3. Stamp pixels (x = 0..3, y = 128) (16 B)
+    // 3. Top-left stamp pixels (x = 0..3, y = 128) (16 B)
     const uint32_t stampY = height > 128 ? 128 : (height - 1);
     const uint64_t stampOff = (uint64_t)stampY * stride;
     if (memory->readBytes(stampOff, chunk, 16) != 16) { *outReadErr = true; return; }
     feed(chunk, 16);
-    *outHash = hash;
     uint32_t fid = 0;
-    if (decodeObs5Stamp(chunk, &fid)) {
+    bool valid = decodeObs5Stamp(chunk, &fid);
+    // 4. Client-center 4-cell stamp pixels (y = height/2, x = cx + {-129, -40, +40, +129}) (16 B)
+    // Eliminates spatial aliasing on bordered windows (3k_bordered) where (0..3, 128) lies on wallpaper.
+    if (width >= 512) {
+        const uint32_t cx = width / 2;
+        const uint32_t xs[4] = { cx - 129, cx - 40, cx + 40, cx + 129 };
+        uint8_t centerChunk[16] = {};
+        for (unsigned k = 0; k < 4; ++k) {
+            const uint64_t off = (uint64_t)midY * stride + (uint64_t)xs[k] * 4;
+            if (memory->readBytes(off, centerChunk + 4 * k, 4) != 4) { *outReadErr = true; return; }
+        }
+        feed(centerChunk, 16);
+        if (!valid && decodeObs5Stamp(centerChunk, &fid)) {
+            valid = true;
+        }
+    }
+    *outHash = hash;
+    if (valid) {
         *outObs5FrameId = fid;
         *outObs5Valid = true;
     }
@@ -219,8 +258,42 @@ extern "C" uint32_t native_legacy_phase1_latch_snapshot(void *out, uint32_t max_
     memcpy(out, &hdr, sizeof(hdr));
     return (uint32_t)(sizeof(hdr) + (size_t)count * sizeof(Phase1DisplayLatchRecord));
 }
+extern "C" uint32_t native_legacy_phase1_e1_snapshot(void *out, uint32_t max_bytes) {
+    if (!out || max_bytes < sizeof(Phase1DisplayHeader) || !gPhase1LatchLock || !gPhase1E1Ring) return 0;
+    const uint32_t maxRecs = (max_bytes - (uint32_t)sizeof(Phase1DisplayHeader)) / (uint32_t)sizeof(Phase1E1Record);
+    Phase1E1Record *dst = reinterpret_cast<Phase1E1Record *>(static_cast<uint8_t *>(out) + sizeof(Phase1DisplayHeader));
+    IOLockLock(gPhase1LatchLock);
+    const uint64_t written = gPhase1E1Written;
+    const uint32_t avail = written < kPhase1E1RingCap ? (uint32_t)written : kPhase1E1RingCap;
+    const uint32_t count = avail < maxRecs ? avail : maxRecs;
+    const uint64_t dropped = written > kPhase1E1RingCap ? written - kPhase1E1RingCap : 0;
+    const uint64_t startIdx = written - count;
+    for (uint32_t i = 0; i < count; ++i) {
+        dst[i] = gPhase1E1Ring[(startIdx + i) % kPhase1E1RingCap];
+    }
+    IOLockUnlock(gPhase1LatchLock);
+    Phase1DisplayHeader hdr = {};
+    memcpy(hdr.magic, "P1E10001", 8);
+    hdr.version = 1;
+    hdr.record_size = sizeof(Phase1E1Record);
+    hdr.total_written = written;
+    hdr.record_count = count;
+    hdr.dropped = dropped > 0xffffffffull ? 0xffffffffu : (uint32_t)dropped;
+    memcpy(out, &hdr, sizeof(hdr));
+    return (uint32_t)(sizeof(hdr) + (size_t)count * sizeof(Phase1E1Record));
+}
+struct NativeAdrenoSurfaceFenceInfo {
+    uint32_t global_submitted;
+    uint32_t global_retired;
+    uint32_t ring_done[2];
+    uint32_t surf_target[2];
+    uint32_t recovery_epoch;
+    uint32_t detail_state;
+    uint32_t flags;
+};
 extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
+extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -446,7 +519,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical;};
+    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
     static constexpr unsigned kDirectSlots=4;
     DirectSlot directSlots[kDirectSlots]={};
     IOMemoryMap *mdpMap=nullptr;
@@ -493,6 +566,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t fenceTarget=0;
     uint64_t fenceSince=0;
     bool fenceCaptured=false,fenceSlow=false;
+    bool gopSurfaceFence=false;
+    bool e1HaveSurf=false,pendingE1Valid=false;
+    uint32_t e1SurfTarget[2]={0,0},e1SurfEpoch=0;
+    uint64_t e1StartUs=0,e1SurfReadyUs=0,e1GlobalReadyUs=0;
+    uint16_t e1Flags=0;
+    uint32_t pendingE1GlobalTarget=0,pendingE1SurfTarget[2]={0,0};
+    uint64_t pendingE1StartUs=0,pendingE1SurfReadyUs=0,pendingE1GlobalReadyUs=0;
+    uint16_t pendingE1Flags=0;
     IOTimerEventSource *fenceTimer=nullptr;
     bool directOn=false,directBoot=true;
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
@@ -512,6 +593,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+        unsigned sfMode=0;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
+        gopSurfaceFence=(sfMode==1);
+        native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;gDirectDisplay=this;
     }
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
@@ -560,29 +644,75 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t iova=ok?native_ufs_dpu_map(unsigned(pick),directPages,count):0;
         if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
         surface->retain();memory->retain();
-        slot={surface,memory,iova,directClock,directPages[0]};
+        const uint64_t firstPa=count?directPages[0]:0;
+        const uint64_t midPa=count?directPages[count/2]:0;
+        const uint64_t lastPa=count?directPages[count-1]:0;
+        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
     }
     // A provider's failed query is not completion. Poll without blocking the display work loop;
     // a slow GPU leaves the previous frame on screen until completion or family cancellation.
     bool traceGpuComplete=false;
-    bool gpuWrote(const OriginalLegacySwapRequest *request) {
+    bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot) {
         traceGpuComplete=false;
         if(fenceFor!=request) {
             fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+            e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;
+            e1StartUs=e1SurfReadyUs=e1GlobalReadyUs=0;e1Flags=0;
         }
         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
         // Preserve the CPU-only backend when no GPU fence interface is linked.
-        if(!&native_adreno_fences_detail && !&native_adreno_fences) {
+        if(!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;
         }
-        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
-            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
+        NativeAdrenoSurfaceFenceInfo sfi={};
+        bool known=false;
+        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);
+        if(useE1Query) {
+            known=native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi);
+            submitted=sfi.global_submitted;retired=sfi.global_retired;
+            detail[0]=sfi.ring_done[0];detail[1]=sfi.ring_done[1];detail[2]=sfi.detail_state;
+        } else {
+            known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
+                (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
+        }
         if(known && !fenceCaptured) {
             fenceTarget=submitted;fenceCaptured=true;
+            if(useE1Query) {
+                e1StartUs=nowUs();
+                e1SurfTarget[0]=sfi.surf_target[0];e1SurfTarget[1]=sfi.surf_target[1];
+                e1SurfEpoch=sfi.recovery_epoch;
+                e1Flags=(uint16_t)(sfi.flags&0xFu);
+                e1HaveSurf=true;
+                native_legacy_e1_stats[1]=native_legacy_e1_stats[1]+1;
+                if(sfi.flags&1u)native_legacy_e1_stats[5]=native_legacy_e1_stats[5]+1;
+                else {
+                    if(sfi.flags&2u)native_legacy_e1_stats[2]=native_legacy_e1_stats[2]+1;
+                    if(sfi.flags&4u)native_legacy_e1_stats[3]=native_legacy_e1_stats[3]+1;
+                    if(!(sfi.flags&6u))native_legacy_e1_stats[4]=native_legacy_e1_stats[4]+1;
+                }
+            }
         }
-        if(known && int32_t(retired-fenceTarget)>=0) {
+        const bool globalDone=known && fenceCaptured && int32_t(retired-fenceTarget)>=0;
+        bool surfDone=globalDone;
+        if(useE1Query && known && e1HaveSurf) {
+            if(sfi.recovery_epoch!=e1SurfEpoch) {
+                e1Flags|=(1u<<4); /* recovery epoch changed -> conservative global fallback */
+                surfDone=globalDone;
+            } else if(e1Flags&1u) {
+                surfDone=globalDone;
+            } else {
+                const bool r0=(e1SurfTarget[0]==0) || (int32_t(sfi.ring_done[0]-e1SurfTarget[0])>=0);
+                const bool r1=(e1SurfTarget[1]==0) || (int32_t(sfi.ring_done[1]-e1SurfTarget[1])>=0);
+                surfDone=r0 && r1;
+            }
+            const uint64_t now=nowUs();
+            if(surfDone && !e1SurfReadyUs)e1SurfReadyUs=now;
+            if(globalDone && !e1GlobalReadyUs)e1GlobalReadyUs=now;
+        }
+        const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
+        if(ready) {
             traceGpuComplete=true;
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);
             if(fenceSince)note(3,-1,request);
@@ -594,6 +724,36 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 native_legacy_direct[10]=native_legacy_direct[10]+us;
                 if(us>native_legacy_direct[11])native_legacy_direct[11]=us;
                 if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;
+            }
+            if(e1HaveSurf) {
+                uint16_t f=e1Flags;
+                if(gopSurfaceFence)f|=(1u<<6);
+                if(gopSurfaceFence && !globalDone) {
+                    f|=(1u<<5);
+                    native_legacy_e1_stats[9]=native_legacy_e1_stats[9]+1;
+                }
+                const uint64_t surfWait=(e1SurfReadyUs>=e1StartUs)?(e1SurfReadyUs-e1StartUs):0;
+                native_legacy_e1_stats[10]=native_legacy_e1_stats[10]+surfWait;
+                if(e1GlobalReadyUs) {
+                    const uint64_t globWait=(e1GlobalReadyUs>=e1StartUs)?(e1GlobalReadyUs-e1StartUs):0;
+                    native_legacy_e1_stats[11]=native_legacy_e1_stats[11]+globWait;
+                    if(globWait>surfWait) {
+                        const uint64_t diff=globWait-surfWait;
+                        native_legacy_e1_stats[6]=native_legacy_e1_stats[6]+1;
+                        native_legacy_e1_stats[7]=native_legacy_e1_stats[7]+diff;
+                        if(diff>native_legacy_e1_stats[8])native_legacy_e1_stats[8]=diff;
+                    }
+                }
+                pendingE1Valid=true;
+                pendingE1GlobalTarget=fenceTarget;
+                pendingE1SurfTarget[0]=e1SurfTarget[0];
+                pendingE1SurfTarget[1]=e1SurfTarget[1];
+                pendingE1StartUs=e1StartUs;
+                pendingE1SurfReadyUs=e1SurfReadyUs;
+                pendingE1GlobalReadyUs=e1GlobalReadyUs;
+                pendingE1Flags=f;
+            } else {
+                pendingE1Valid=false;
             }
             fenceFor=nullptr;return true;
         }
@@ -669,9 +829,32 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 gPhase1LatchRing[gPhase1LatchWritten % kPhase1LatchRingCap] = rec;
                 ++gPhase1LatchWritten;
                 const uint64_t dropped = gPhase1LatchWritten > kPhase1LatchRingCap ? gPhase1LatchWritten - kPhase1LatchRingCap : 0;
+                if(gPhase1E1Ring && pendingE1Valid) {
+                    Phase1E1Record e1 = {};
+                    e1.flip_submit_us = pendingFlipSubmitUs;
+                    e1.flush_cleared_us = confirmNow;
+                    e1.validated_delta_us = (obsValidatedUs && pendingFlipSubmitUs >= obsValidatedUs)
+                        ? (uint32_t)((pendingFlipSubmitUs - obsValidatedUs) > 0xffffffffull ? 0xffffffffu : (pendingFlipSubmitUs - obsValidatedUs)) : 0;
+                    e1.fence_start_delta_us = (pendingE1StartUs && pendingFlipSubmitUs >= pendingE1StartUs)
+                        ? (uint32_t)((pendingFlipSubmitUs - pendingE1StartUs) > 0xffffffffull ? 0xffffffffu : (pendingFlipSubmitUs - pendingE1StartUs)) : 0;
+                    e1.surf_wait_us = (pendingE1SurfReadyUs >= pendingE1StartUs)
+                        ? (uint32_t)((pendingE1SurfReadyUs - pendingE1StartUs) > 0xffffffffull ? 0xffffffffu : (pendingE1SurfReadyUs - pendingE1StartUs)) : 0;
+                    e1.global_wait_us = pendingE1GlobalReadyUs
+                        ? (uint32_t)((pendingE1GlobalReadyUs >= pendingE1StartUs)
+                            ? ((pendingE1GlobalReadyUs - pendingE1StartUs) > 0xffffffffull ? 0xffffffffu : (pendingE1GlobalReadyUs - pendingE1StartUs)) : 0)
+                        : 0xffffffffu;
+                    e1.global_target = pendingE1GlobalTarget;
+                    e1.surf_target0 = pendingE1SurfTarget[0];
+                    e1.surf_target1 = pendingE1SurfTarget[1];
+                    e1.flags = (uint16_t)(pendingE1Flags | (pending ? (1u << 7) : 0u));
+                    e1.slot = (pendingSlot >= 0 && pendingSlot < 255) ? (uint16_t)pendingSlot : 0xFFFFu;
+                    gPhase1E1Ring[gPhase1E1Written % kPhase1E1RingCap] = e1;
+                    ++gPhase1E1Written;
+                }
                 IOLockUnlock(gPhase1LatchLock);
                 obsSet(39, dropped);
             }
+            pendingE1Valid = false;
         }
         const uint32_t us=uint32_t(ns/1000);
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
@@ -778,6 +961,9 @@ public:
             if(!gPhase1LatchRing) gPhase1LatchRing = static_cast<Phase1DisplayLatchRecord *>(IOMallocData(kPhase1LatchRingCap * sizeof(Phase1DisplayLatchRecord)));
             if(gPhase1LatchRing) memset(gPhase1LatchRing, 0, kPhase1LatchRingCap * sizeof(Phase1DisplayLatchRecord));
             gPhase1LatchWritten = 0;
+            if(!gPhase1E1Ring) gPhase1E1Ring = static_cast<Phase1E1Record *>(IOMallocData(kPhase1E1RingCap * sizeof(Phase1E1Record)));
+            if(gPhase1E1Ring) memset(gPhase1E1Ring, 0, kPhase1E1RingCap * sizeof(Phase1E1Record));
+            gPhase1E1Written = 0;
             obsSet(0,3);
         }
         publishOneLayer();
@@ -960,8 +1146,8 @@ public:
             obsSet(6,format);obsSet(7,planes);
         }
         if(directOn && !half && !gpuBypass && !latchRequest) {
-            if(!gpuWrote(request)) {transferred=true;return;}
             const int slot=directSlot(surface,memory);
+            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}
             if(slot>=0) {
                 if(phase1) {
                     bool obs5Valid=false, readErr=false;
