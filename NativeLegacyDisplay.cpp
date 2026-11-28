@@ -1207,10 +1207,32 @@ public:
         if(type!=3)return kIOReturnBadArgument;
         memcpy(static_cast<unsigned char *>(request)+kNotifyMask,&mask,4);return kIOReturnSuccess;
     }
-    // No factory calibration, frame-info trace or CRC on a GOP scanout.
+    // Classic OSAsyncReference64 is the only type-3 transport NativeLegacyDisplay implements;
+    // base IOMobileFramebufferLegacy::finfo_support_io_shared_queue (slot 461) returns true and
+    // skips setAsyncReference64(), which leaves kNotifyAsyncReference zeroed.
+    bool finfoSupportIOSharedQueue() override {return false;}
+    static bool legacyFrameInfoEnabled() {
+        static int cached=-1;
+        if(cached<0) {
+            static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-frame-info";
+            unsigned v=1;PE_parse_boot_argn(kArg,&v,sizeof v);
+            cached=(v!=0)?1:0;
+        }
+        return cached!=0;
+    }
+    // No factory calibration or CRC on a GOP scanout; reset type-3 notify mask & last_time on unsubscribe
+    // so re-subscription starts with delta == 0 and no stale mask persists.
     IOReturn factoryPortal(void *,task_t) override {return kIOReturnUnsupported;}
     IOReturn executeFactoryConfigurations() override {return kIOReturnUnsupported;}
-    IOReturn setFrameInfoNotificationState(void *,bool) override {return kIOReturnSuccess;}
+    IOReturn setFrameInfoNotificationState(void *request,bool enable) override {
+        if(!enable && request) {
+            auto r=static_cast<unsigned char *>(request);
+            uint32_t zeroMask=0;uint64_t zeroTime=0;
+            memcpy(r+kNotifyMask,&zeroMask,4);
+            memcpy(r+kNotifyLastTime,&zeroTime,8);
+        }
+        return kIOReturnSuccess;
+    }
     IOReturn notifyCrcReady(uint32_t) override {return kIOReturnSuccess;}
 #else
     IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
@@ -1310,12 +1332,27 @@ public:
         if(!data || data->getLength()!=sizeof(*pitch))return kIOReturnBadArgument;
         memcpy(pitch,data->getBytesNoCopy(),sizeof(*pitch));return kIOReturnSuccess;
     }
-    // Selector 74 enumerates optional frame-info trace keys, not display
-    // modes. This backend implements no trace-key subscription contract.
-    IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {
+    // Selector 74: advertise the 3 FrameInfo keys that map 1:1 to SwapInfo & doSwapInfoNotify
+    // with *mask=0 (*flags=0 -> classic OSAsyncReference64 transport). Gate with legacy-frame-info=0/1.
+    IOReturn supportedFrameInfo(uint32_t index,uint32_t *count,char *key,uint32_t *mask) override {
         native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;
         if(!count || !key || !mask)return kIOReturnBadArgument;
-        *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
+        *count=0;*mask=0;bzero(key,64);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(!legacyFrameInfoEnabled())return kIOReturnUnsupported;
+        static const char kKeys[3][24] __attribute__((section("__DATA_CONST,__const")))={
+            "Presentation_time",
+            "Presentation_delta",
+            "Requested_presentation",
+        };
+        *count=3;
+        if(index>=3)return kIOReturnBadArgument;
+        memcpy(key,kKeys[index],sizeof(kKeys[index]));
+        return kIOReturnSuccess;
+#else
+        (void)index;
+        return kIOReturnUnsupported;
+#endif
     }
     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
         native_legacy_client_enter(task,type);
