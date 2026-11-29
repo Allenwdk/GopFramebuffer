@@ -749,7 +749,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         scanReturn.reset();
         snapshotPin={};
-        if(!gSnapshotLock)gSnapshotLock=IOLockAlloc();
+        if(!__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE)) {
+            IOLock *fresh=IOLockAlloc();
+            IOLock *expected=nullptr;
+            if(!__atomic_compare_exchange_n(&gSnapshotLock,&expected,fresh,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE) && fresh)
+                IOLockFree(fresh);
+        }
         for(auto &t:takenSwaps)t={};
         takeSeq=0;
         clearStaged();
@@ -762,11 +767,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
     // visible width) so the picture shows what the panel shows.
     friend void native_legacy_direct_snapshot(void);
-    void snapshot() {
-        IOLock *lock=__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE);
+    void snapshotLocked() {
         IOWorkLoop *loop=getWorkLoop();
-        if(!lock || !loop)return;
-        IOLockLock(lock);
+        if(!loop)return;
         struct BeginArgs {
             NativeLegacyDisplay *display;
             IOMemoryDescriptor *source;
@@ -795,7 +798,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return kIOReturnSuccess;
         };
         loop->runAction(beginAction,this,&args);
-        if(!args.ok){IOLockUnlock(lock);return;}
+        if(!args.ok)return;
         uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());
         const uint64_t outLen=args.bootMap->getLength();
         const uint64_t rowBytes=uint64_t(args.width)*4;
@@ -823,7 +826,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         loop->runAction(endAction,this);
         args.source->release();
         args.bootMap->release();
-        IOLockUnlock(lock);
     }
     void flip(uint32_t iova,uint32_t stride) {
         shownStride=stride;
@@ -1371,6 +1373,12 @@ public:
             d->timedKickDeferred=false;
             return kIOReturnSuccess;
         };
+        if(IOLock *lock=__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE)) {
+            IOLockLock(lock);
+            if(__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE)==this)
+                __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
+            IOLockUnlock(lock);
+        }
         if(auto *loop=getWorkLoop())loop->runAction(revoke,this);
         else revoke(this,nullptr,nullptr,nullptr,nullptr);
         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
@@ -2263,6 +2271,12 @@ public:
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
-extern "C" void native_legacy_direct_snapshot(void) {if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->snapshot();}
+extern "C" void native_legacy_direct_snapshot(void) {
+    IOLock *lock=__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE);
+    if(!lock)return;
+    IOLockLock(lock);
+    if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->snapshotLocked();
+    IOLockUnlock(lock);
+}
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
