@@ -56,6 +56,19 @@ public:
         return back;
     }
 
+    // Non-mutating check of which page retiring `seq` would hand back to Core Animation, or nullptr.
+    const void *peekRetired(uint64_t seq) const
+    {
+        const void *page = kUnknown;
+        for (const TakenPage &slot : takenPages) {
+            if (slot.seq == seq && seq)
+                page = slot.page;
+        }
+        if (page == kUnchanged)
+            return nullptr;
+        return last && page && last != page ? last : nullptr;
+    }
+
     // The page the last retiring swap showed (kUnknown when not known).
     const void *lastShown() const
     {

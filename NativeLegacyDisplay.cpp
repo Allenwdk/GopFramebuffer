@@ -9,6 +9,7 @@
 #include "NativeHalfCodes.h"
 #include "NativeLatchSchedule.h"
 #include "NativeScanReturn.h"
+#include "NativeSnapshotPin.h"
 #include "NativeTimedPresent.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -438,6 +439,7 @@ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
 #endif
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
+static IOLock *gSnapshotLock=nullptr;
 extern "C" void native_legacy_direct_snapshot(void);
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
@@ -609,6 +611,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // M4.8 Component B: Switch ScanReturn zero-tearing runtime verifier (static to keep IOKit instance/ctor lean).
     static inline native_display::ScanReturn scanReturn;
+    static inline native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank=0;
     void noteScanTaken(const OriginalLegacySwapRequest *request,const void *page) {
         if(!request || seqOf(request))return;
@@ -745,25 +748,82 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
         scanReturn.reset();
+        snapshotPin={};
+        if(!gSnapshotLock)gSnapshotLock=IOLockAlloc();
         for(auto &t:takenSwaps)t={};
         takeSeq=0;
         clearStaged();
         pendingE1={};
         latchCoarseWake=false;
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
-        directOn=true;gDirectDisplay=this;
+        directOn=true;
+        __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);
     }
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
     // visible width) so the picture shows what the panel shows.
     friend void native_legacy_direct_snapshot(void);
     void snapshot() {
-        if(!directOn || directBoot || shownSlot<0 || !bootMapping || !shownStride)return;
-        IOMemoryDescriptor *source=directSlots[shownSlot].memory;
-        PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-        if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;
-        uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());
-        for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
-            if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
+        IOLock *lock=__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE);
+        IOWorkLoop *loop=getWorkLoop();
+        if(!lock || !loop)return;
+        IOLockLock(lock);
+        struct BeginArgs {
+            NativeLegacyDisplay *display;
+            IOMemoryDescriptor *source;
+            IOMemoryMap *bootMap;
+            uint32_t width,height,srcStride,dstRowBytes;
+            bool ok;
+        } args={this,nullptr,nullptr,0,0,0,0,false};
+        auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+            auto *a=static_cast<BeginArgs *>(a0);
+            NativeLegacyDisplay *d=a->display;
+            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
+            IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;
+            PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
+            if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||
+               video.v_width!=width || video.v_height!=height || video.v_rowBytes<uint64_t(width)*4)return kIOReturnSuccess;
+            if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;
+            source->retain();
+            d->bootMapping->retain();
+            a->source=source;
+            a->bootMap=d->bootMapping;
+            a->width=width;
+            a->height=height;
+            a->srcStride=d->shownStride;
+            a->dstRowBytes=uint32_t(video.v_rowBytes);
+            a->ok=true;
+            return kIOReturnSuccess;
+        };
+        loop->runAction(beginAction,this,&args);
+        if(!args.ok){IOLockUnlock(lock);return;}
+        uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());
+        const uint64_t outLen=args.bootMap->getLength();
+        const uint64_t rowBytes=uint64_t(args.width)*4;
+        for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)
+            if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;
+        auto endAction=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+            auto *d=static_cast<NativeLegacyDisplay *>(owner);
+            const auto rel=d->snapshotPin.end();
+            if(rel.retireRequest) {
+                const auto *req=static_cast<const OriginalLegacySwapRequest *>(rel.retireRequest);
+                if(d->retireSwap(req,true,rel.retireTime)) {
+                    if(d->stagedRequest) {
+                        if(d->stagedReady)d->flipStagedNow();
+                    } else {
+                        d->transferred=false;
+                        d->timedKickDeferred=false;
+                        d->kickSwapQueue();
+                    }
+                }
+            } else if(rel.rekick && !d->transferred) {
+                d->kickSwapQueue();
+            }
+            return kIOReturnSuccess;
+        };
+        loop->runAction(endAction,this);
+        args.source->release();
+        args.bootMap->release();
+        IOLockUnlock(lock);
     }
     void flip(uint32_t iova,uint32_t stride) {
         shownStride=stride;
@@ -778,7 +838,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         int pick=-1;
         for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}
         for(unsigned k=0;k<kDirectSlots;++k) {
-            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot)continue;
+            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;
             if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
         }
         if(pick<0)return -1;
@@ -954,7 +1014,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             advanceStagedFence();
             return;
         }
-        if(!latchRequest && !stagedRequest) {
+        if(!latchRequest && !stagedRequest && !snapshotPin.hasDeferredRetire()) {
             transferred=false;
             kickSwapQueue();
         }
@@ -1010,7 +1070,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             stagedDigestFlags=(uint8_t)((readErr?(1u<<4):0u)|(obs5Valid?(1u<<5):0u));
         }
         stagedReady=true;
-        if(!latchRequest)flipStagedNow();
+        if(!latchRequest && !snapshotPin.hasDeferredRetire())flipStagedNow();
     }
     void tryStageNext() {
         if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
@@ -1177,10 +1237,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t us=uint32_t(ns/1000);
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
         native_legacy_direct[5]=native_legacy_direct[5]+us;
+        const int prevShown=shownSlot;
         shownSlot=pendingSlot;pendingSlot=-1;
         stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
-        if(!retireSwap(request,true,pending?0:latchNow))return;
+        const uint64_t confirmedTime=pending?0:latchNow;
+        if(snapshotPin.active()) {
+            const uint64_t seq=seqOf(request);
+            const void *wouldReturn=seq?scanReturn.peekRetired(seq):nullptr;
+            if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
+        }
+        if(!retireSwap(request,true,confirmedTime))return;
         if(stagedRequest) {
             if(stagedReady) {
                 flipStagedNow();
@@ -1297,6 +1364,9 @@ public:
             d->clearStaged();
             for(auto &tk:d->takenSwaps)tk={};
             d->scanReturn.reset();
+            d->snapshotPin.cancelPendingWork();
+            d->directOn=false;
+            __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
             d->fenceFor=nullptr;d->fenceTarget=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceSlow=false;d->traceGpuComplete=false;
             d->timedKickDeferred=false;
             return kIOReturnSuccess;
@@ -1464,6 +1534,7 @@ public:
                !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
             }
+            if(snapshotPin.deferFallbackKickIfActive())return;
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             directToBoot();
             noteScanTaken(request,&scanBlank);
@@ -1557,6 +1628,7 @@ public:
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
+        if(snapshotPin.deferFallbackKickIfActive())return;
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
@@ -1714,6 +1786,7 @@ public:
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
         scanReturn.reset();
+        snapshotPin.cancelPendingWork();
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
@@ -2190,6 +2263,6 @@ public:
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
-extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
+extern "C" void native_legacy_direct_snapshot(void) {if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->snapshot();}
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
