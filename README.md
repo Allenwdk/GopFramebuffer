@@ -20,4 +20,19 @@ Build and interface details: [documentation](https://unixnu.com/drivers/gop-fram
 
 Display traces obtain physical addresses from prepared direct-display slots. Validation records use address zero until a slot is mapped; the flip record supplies the mapped address. Observers do not prepare memory or query unwired descriptors.
 
+
+## Uke 24A446 integration (2026-11-03)
+
+The requested-scanout initialization correction and upstream fence/cancellation lifecycle are included in the user-accepted uke GPU baseline (kernel CRC `90B6BC701210D9DB`). Boot, icon/widget loading and Settings/Dock transitions are reported working after the corresponding Metal library fix. No isolated display-throughput or long-run timing result is inferred.
+
+A pending direct scanout retry on the same validated queue head checks fence progress before repeating surface validation and scanout preparation. A completed fence is followed by the original checks before scanout. In diagnostic mode 2 the latch trace records the final status, including a timeout.
+
+When the platform delivers a CP fence IRQ, direct scanout can recheck the waiting fence on its work loop. The notification alone cannot release a frame. The timer remains as a fallback.
+
+The hard IRQ queues a coalesced callout at the default timer's priority. The callout takes the display work-loop gate for a fence recheck. The 200 µs timer remains until a recheck actually runs from the IRQ path, then changes to a 500 µs fallback.
+
+For an all-layers-disabled swap on the direct path, fill the GOP buffer before programming the DPU flip. Keep the displayed direct slot pinned until the flip latches. A latch timeout retires the request without reporting a confirmed black scanout.
+
 The macOS display attributes, the timing and color elements and the hot plug state follow the display driver of [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM), the DroidVM port booted with UniXNU.
+
+The Uke 24A446 build can publish a secondary Legacy framebuffer with `uke-dp-desktop=1`. It registers a disconnected connector during display enumeration. The framebuffer's `external` property is an OSBoolean, and the provider's property of the same name is a four-byte OSData index. It sends the connection notification after the primary display completes its first swap and the board supplies the DP mode and scanout buffers. It uses the original IOMFB notification and swap completion paths. The DP connector removes its transfer callbacks under the framebuffer's work-loop gate before it retires the hardware and releases the buffers. The second instance accepts one BGRA, RGhA or two-plane b3a8 layer over black. It validates source and target rectangles independently and scales into the target rectangle when needed.
