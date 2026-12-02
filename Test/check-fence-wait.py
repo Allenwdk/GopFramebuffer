@@ -11,8 +11,11 @@ source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pa
 text = source.read_text()
 methods = []
 # The cancellation method includes a platform conditional and ends at its closing brace.
-for start, end, keep in [('    void clearFenceWait(', '    bool directOn=', ''),
+for start, end, keep in [('    void disarmFenceWatch(', '    IOTimerEventSource *fenceTimer', ''),
+                         ('    void clearFenceWait(', '    bool directOn=', ''),
                          ('    bool gpuWrote(', '    static void fenceFired(', ''),
+                         ('    bool deferPendingLatch(', '    void latchTick()', ''),
+                         ('    bool finishBootFlip()', '    bool vsyncWanted(', ''),
                          ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
@@ -21,12 +24,14 @@ harness = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include "NativeScanReturn.h"
+#include "NativeSnapshotPin.h"
 struct OriginalLegacySwapRequest {};
 static uint64_t clockNow=1000000;
 static uint64_t mach_absolute_time() { return clockNow; }
 static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *out) { *out=time; }
 static uint32_t native_legacy_direct[14];
-static uint32_t native_legacy_fence_irq_stats[5];
+static uint64_t native_legacy_e1_stats[14];
 static uint64_t native_legacy_swap_timeouts;
 static bool queryKnown;
 static uint32_t querySubmitted,queryRetired,queryReason;
@@ -50,6 +55,19 @@ static bool scanout(uint32_t *submitted,uint32_t *retired,uint32_t *extra,const 
 #define native_adreno_scanout_fences_detail (*queryScanout)
 #define native_adreno_fences_detail (*queryDetail)
 #define native_adreno_fences (*queryLegacy)
+struct NativeAdrenoSurfaceFenceInfo {
+    uint32_t global_submitted,global_retired,ring_done[2],detail_state,surf_target[2],recovery_epoch,flags;
+};
+static bool (*querySurface)(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *)=nullptr;
+#define native_adreno_surface_fence (*querySurface)
+static unsigned armed,disarmed;
+static void armWatch(uint32_t,uint32_t,uint32_t,bool) {++armed;}
+static void disarmWatch() {++disarmed;}
+static auto *armDisplayWatch=armWatch;
+static auto *disarmDisplayWatch=disarmWatch;
+#define native_adreno_arm_display_watch (*armDisplayWatch)
+#define native_adreno_disarm_display_watch (*disarmDisplayWatch)
+#define native_adreno_fences (*queryLegacy)
 enum {GpuTraceDisplayFence=22,GpuTraceScanoutReady=72};
 struct NativeGpuScanoutFence {uint64_t faults,suspends;uint32_t fence,ring;uint64_t connection;};
 #define NATIVE_LEGACY_SURFACE_ID 1
@@ -60,30 +78,67 @@ static unsigned pollExact(const NativeGpuScanoutFence *claim) {
 }
 static unsigned (*pollScanout)(const NativeGpuScanoutFence *)=pollExact;
 #define native_adreno_poll_scanout_fence (*pollScanout)
-static unsigned lastReason;
-template<class... Args> static void gpuTraceEvent(unsigned event,unsigned,uint64_t,unsigned reason,Args...) {
-    if(event==GpuTraceScanoutReady){assert(reason==200);++exactReady;}
-    else lastReason=reason;
+static unsigned lastReason,lastPhase;
+static void gpuTraceEvent(unsigned event,unsigned,uint64_t,unsigned fence) {
+    assert(event==GpuTraceScanoutReady && fence==200);++exactReady;
+}
+static void gpuTraceEvent(unsigned event,unsigned,uint64_t,unsigned phase,uint32_t,uint32_t,
+                          uint32_t,uint64_t,uint32_t,uint32_t,uint32_t reason) {
+    assert(event==GpuTraceDisplayFence);
+    lastReason=reason;lastPhase=phase;
 }
 struct Timer {
     unsigned delay=0,polls=0;
     void setTimeoutUS(unsigned us) {delay=us;++polls;}
+    void setTimeoutMS(unsigned ms) {setTimeoutUS(ms*1000);}
     void cancelTimeout() {delay=0;}
 };
 struct Display {
+    struct DirectSlot {uint64_t physical,midPhysical,lastPhysical;};
+    struct E1Snapshot {
+        bool valid;
+        uint32_t globalTarget,surfTarget[2];
+        uint64_t startUs,surfReadyUs,globalReadyUs;
+        uint16_t flags;
+        uint32_t fenceWaitUs;
+    } pendingE1{};
     const OriginalLegacySwapRequest *fenceFor=nullptr,*gpuRequest=nullptr,*validated[8]={};
+    const OriginalLegacySwapRequest *latchRequest=nullptr;
     NativeGpuScanoutFence swapFences[8]{};
     uint32_t fenceTarget=0;
     uint64_t fenceSince=0;
     bool fenceCaptured=false,fenceSlow=false,traceGpuComplete=false,gpuRetired=false,transferred=false;
-    Timer timer;
+    bool e1HaveSurf=false,gopSurfaceFence=true,gopFenceIrq=false,fenceWatchArmed=false;
+    uint32_t e1SurfTarget[2]{},e1SurfEpoch=0,lastFenceWaitUs=0;
+    uint64_t e1StartUs=0,e1SurfReadyUs=0,e1GlobalReadyUs=0;
+    uint16_t e1Flags=0;
+    bool phase1=false,latchCoarseWake=false,latchSlow=false,timedKickDeferred=false;
+    bool directOn=true,directBoot=true,bootFlipPending=false;
+    int shownSlot=-1,pendingSlot=-1,stagedSlot=-1;
+    uint64_t vsyncPllAnchor=0,lastConfirmedLatchUs=0,pendingSwapTime=0;
+    uint64_t validatedAt[8]{},validatedAtMach[8]{},traceRequestIds[8]{},takenSwaps[8]{};
+    native_display::ScanReturn scanReturn;
+    native_display::SnapshotPin snapshotPin;
+    static constexpr unsigned kCtlFlush=0;
+    uint32_t mdp[1]{},panelFlipMask=3,bootIova=0xe3940000,bootStride=12800;
+    unsigned bootWrites=0;
+    void flip(uint32_t iova,uint32_t stride) {
+        assert(iova==0xe3940000 && stride==12800);
+        mdp[0]=panelFlipMask;++bootWrites;
+    }
+    Timer timer,latch;
     Timer *fenceTimer=&timer;
-    const Timer *fenceIrqLoop=nullptr;
+    Timer *latchTimer=&latch,*fenceWakeSource=nullptr;
     bool irqWaiting=false;
     void setFenceIrqWait(bool waiting) {irqWaiting=waiting;}
     unsigned waits=0,passed=0;
     uint64_t traceId(const OriginalLegacySwapRequest *) {return 1;}
+    uint64_t nowUs() const {return clockNow/1000;}
     void stat(unsigned) {}
+    void obsInc(unsigned) {}
+    struct Phase1Write { Phase1Write() {} };
+    void clearStaged() {stagedSlot=-1;}
+    void armLatchTimer(bool initial) {assert(!initial);latch.setTimeoutUS(150);}
     void note(unsigned event,int,const OriginalLegacySwapRequest *) {if(event==2)++waits;if(event==3)++passed;}
 #include "methods.inc"
 };
@@ -97,7 +152,7 @@ int main() {
     query(true,89,88);
     assert(!d.gpuWrote(&a) && d.fenceTarget==89 && d.timer.delay==200);
     query(false,0,0,1);
-    assert(!d.gpuWrote(&a) && !d.traceGpuComplete && lastReason==4);
+    assert(!d.gpuWrote(&a) && !d.traceGpuComplete && lastPhase==4 && lastReason==1);
     assert(d.fenceFor==&a && d.fenceTarget==89 && d.waits==1);
     // A later submission must not move this frame's target.
     query(true,99,88);assert(!d.gpuWrote(&a) && d.fenceTarget==89);
@@ -147,10 +202,10 @@ int main() {
     query(false,0,0,1);clockNow+=250000000;
     assert(!d.gpuWrote(&a) && native_legacy_direct[12]==slow+1 && d.fenceTarget==120);
     query(true,130,120);assert(d.gpuWrote(&a) && d.traceGpuComplete);
-    d.fenceIrqLoop=&d.timer;native_legacy_fence_irq_stats[2]=1;
-    query(true,131,130);assert(!d.gpuWrote(&a) && d.timer.delay==500);
-    query(true,132,131);assert(d.gpuWrote(&a));
-    d.fenceIrqLoop=nullptr;native_legacy_fence_irq_stats[2]=0;
+    d.fenceWakeSource=&d.timer;d.gopFenceIrq=true;
+    query(true,131,130);assert(!d.gpuWrote(&a) && d.timer.delay==2000 && armed==1);
+    query(true,132,131);assert(d.gpuWrote(&a) && disarmed==1);
+    d.fenceWakeSource=nullptr;d.gopFenceIrq=false;
 
     // A new head discards the previous head's target and elapsed time.
     query(true,140,139);assert(!d.gpuWrote(&a));
@@ -174,7 +229,23 @@ int main() {
     query(false,0,0,1);assert(!d.gpuWrote(&a));
     query(true,170,169);assert(!d.gpuWrote(&a));
     query(true,171,170);assert(d.gpuWrote(&a));
-    queryLegacy=nullptr;assert(d.gpuWrote(&b) && !d.traceGpuComplete && lastReason==0);
+    queryLegacy=nullptr;assert(d.gpuWrote(&b) && !d.traceGpuComplete && lastReason==4);
+
+    // Cancellation requests the firmware buffer but pins both hardware
+    // slots until the DPU acknowledges its flip. Retrying writes only once.
+    d.directBoot=false;d.shownSlot=0;d.pendingSlot=1;d.stagedSlot=2;d.latchRequest=&a;
+    assert(d.deferPendingLatch(true,false) && d.latch.delay==150);
+    const auto lateLatches=native_legacy_direct[3];
+    d.vsyncPllAnchor=clockNow;d.latchCoarseWake=true;
+    assert(d.deferPendingLatch(true,true) && d.deferPendingLatch(true,true));
+    assert(d.shownSlot==0 && d.pendingSlot==1 && d.latchRequest==&a && d.latch.delay==1000);
+    assert(native_legacy_direct[3]==lateLatches+1 && !d.vsyncPllAnchor && !d.latchCoarseWake);
+    assert(!d.deferPendingLatch(false,true));
+    assert(d.cancelSwapsAfterTimeout() && d.bootFlipPending && !d.latchRequest);
+    assert(d.shownSlot==0 && d.pendingSlot==1 && d.stagedSlot==-1);
+    assert(!d.directToBoot() && d.bootWrites==1 && !d.finishBootFlip());
+    d.mdp[0]=0;
+    assert(d.finishBootFlip() && d.directBoot && d.shownSlot==-1 && d.pendingSlot==-1);
     std::puts("PASS: actual display methods defer busy/unknown/slow fences, preserve targets and clear cancelled waits");
 }
 '''
@@ -183,7 +254,8 @@ with tempfile.TemporaryDirectory(prefix='gop-fence-wait-') as directory:
     root = Path(directory)
     (root / 'methods.inc').write_text('\n'.join(methods))
     (root / 'test.cpp').write_text(harness)
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-I', str(Path(__file__).resolve().parents[1]),
                     str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
     subprocess.run([str(root / 'test')], check=True)

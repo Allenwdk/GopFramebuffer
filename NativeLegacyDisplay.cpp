@@ -1362,7 +1362,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(fenceTimer)fenceTimer->cancelTimeout();
     }
     bool directOn=false,directBoot=true,latchTraceFinalOnly=false;
-    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+    bool bootFlipPending=false,latchSlow=false;
+    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018;
+    uint32_t bootIova=0,bootStride=0;
     uint32_t panelLeftPipe=kVig[0];
     uint32_t panelFlipMask=3;
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
@@ -1648,6 +1650,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void startDirect() {
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
+        // The display SMMU retains the firmware's low identity window. Use
+        // this board's validated GOP address and pitch for every hand-back.
+        PE_Video video={};
+        if(!bootMapping || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           video.v_baseAddr<0x80000000ull || video.v_baseAddr>=0x100000000ull ||
+           bootMapping->getLength()>0x100000000ull-video.v_baseAddr ||
+           !video.v_rowBytes || video.v_rowBytes>UINT16_MAX)return;
+        bootIova=uint32_t(video.v_baseAddr);bootStride=uint32_t(video.v_rowBytes);
         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
         if(memory)memory->release();
@@ -2029,7 +2039,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         stat(9);note(4,slot,request);noteFlipDelay(request);
         shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
-        latchStart=mach_absolute_time();armLatchTimer(true);
+        latchStart=mach_absolute_time();latchSlow=false;armLatchTimer(true);
         if(gopDirectPipeline)tryStageNext();
     }
     void advanceStagedFence() {
@@ -2108,22 +2118,39 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+    bool deferPendingLatch(bool pending,bool late) {
+        if(!pending)return false;
+        if(late) {
+            if(!latchSlow) {
+                latchSlow=true;native_legacy_direct[3]=native_legacy_direct[3]+1;
+                if(phase1){Phase1Write update;obsInc(3);}
+            }
+            vsyncPllAnchor=0;latchCoarseWake=false;
+            latchTimer->setTimeoutMS(1);
+        } else armLatchTimer(false);
+        return true;
+    }
     void latchTick() {
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
         if(external){pollExternal();return;}
 #endif
+        if(bootFlipPending) {
+            if(finishBootFlip())kickSwapQueue();
+            else latchTimer->setTimeoutMS(1);
+            return;
+        }
         if(!latchRequest)return;
         const uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
         const uint32_t flush=mdp[kCtlFlush/4];
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         const bool pending=(flush&panelFlipMask)!=0, late=ns>=50000000ull;
-        if(pending && !late){armLatchTimer(false);return;}
+        if(deferPendingLatch(pending,late))return;
         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
             ++latchCoarseOvershoots;
             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
         }
-        if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
+        if(late && !latchSlow)native_legacy_direct[3]=native_legacy_direct[3]+1;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(!pending) {
             uint64_t requested=0;
@@ -2232,8 +2259,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #endif
         const int prevShown=shownSlot;
         const bool blank=pendingSlot<0;
-        // A blank swap exposes the prefilled GOP buffer only after its flush latches.
-        if(blank && pending){armLatchTimer(false);return;}
         shownSlot=pendingSlot;pendingSlot=-1;
         if(blank){directBoot=true;native_legacy_direct[8]=native_legacy_direct[8]+1;}
 
@@ -2264,15 +2289,25 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         timedKickDeferred=false;
         kickSwapQueue();
     }
-    // Back to the boot loader's memory (the blank frame and the copy are drawn there).
-    void directToBoot() {
+    bool finishBootFlip() {
+        if(mdp[kCtlFlush/4]&panelFlipMask)return false;
+        bootFlipPending=false;directBoot=true;shownSlot=-1;pendingSlot=-1;
+        native_legacy_direct[8]=native_legacy_direct[8]+1;
+        return true;
+    }
+    // Keep the last source pinned until CTL confirms the firmware buffer.
+    bool directToBoot() {
         latchCoarseWake=false;
-        if(!directOn || directBoot)return;
-        if(latchTimer)latchTimer->cancelTimeout();
+        if(!directOn || directBoot)return true;
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
-        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
-        native_legacy_direct[8]=native_legacy_direct[8]+1;
+        if(!bootFlipPending) {
+            flip(bootIova,bootStride);
+            bootFlipPending=true;
+        }
+        if(finishBootFlip())return true;
+        latchTimer->setTimeoutMS(1);
+        return false;
     }
     bool vsyncWanted() const {
         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
@@ -2458,7 +2493,14 @@ public:
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             auto *d=static_cast<NativeLegacyDisplay *>(owner);
             d->disarmFenceWatch();
-            d->directToBoot();
+            if(!d->directToBoot()) {
+                // The work loop is about to stop. Give the pending hand-back
+                // a chance to latch while both hardware slots are still pinned.
+                for(unsigned retry=0;retry<50 && d->bootFlipPending;++retry) {
+                    IOSleep(1);
+                    d->finishBootFlip();
+                }
+            }
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
             d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
             d->vsyncPllAnchor=0;d->latchCoarseWake=false;
@@ -2644,6 +2686,7 @@ public:
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
         if(external){kickExternal();return;}
 #endif
+        if(bootFlipPending)return;
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
         stat(1);
         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
@@ -2702,10 +2745,11 @@ public:
 #if defined(NATIVE_LEGACY_EXTERNAL_DISPLAY)
                 pendingPanelFormat=blankFormat;
 #endif
-                flip(kBootIova,kBootStride);
+                flip(bootIova,bootStride);
                 pendingSlot = -1;
                 latchRequest = request;
                 latchStart = mach_absolute_time();
+                latchSlow = false;
                 armLatchTimer(true);
                 return;
             }
@@ -2789,14 +2833,14 @@ public:
                 }
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
-                latchStart=mach_absolute_time();armLatchTimer(true);
+                latchStart=mach_absolute_time();latchSlow=false;armLatchTimer(true);
                 if(gopDirectPipeline)tryStageNext();
                 return;
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
-        directToBoot();
+        if(!directToBoot())return;
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
         const uint32_t copyFormat=half?halfOfferFormat():NGP_BGRX8888;
@@ -2911,6 +2955,12 @@ public:
     }
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     uint64_t pendingSwapTime;   // no initializer: IOKit objects are zero-allocated
+#if defined(NATIVE_LEGACY_COMPLETION_CLOCK)
+    uint64_t completionClock() override {
+        // The 24A446 family samples this slot when recording completion.
+        return pendingSwapTime ? pendingSwapTime : IOMobileFramebufferLegacy::completionClock();
+    }
+#endif
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
         unsigned retire=0,cpuPresent=0;
         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
@@ -2952,7 +3002,14 @@ public:
     void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {
         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
+#if defined(NATIVE_LEGACY_COMPLETION_CLOCK)
+        // A GOP memory store has no confirmed panel latch. Let the family
+        // use its own completion clock when handling these transfers.
+        (void)confirmedTime;
+        if(!retireSwap(request,force))return;
+#else
         if(!retireSwap(request,force,confirmedTime))return;
+#endif
         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
         transferred=false;
@@ -2980,7 +3037,8 @@ public:
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
+        latchRequest=nullptr;pendingE1={};
+        if(directToBoot())pendingSlot=-1;
         vsyncPllAnchor=0;latchCoarseWake=false;
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
