@@ -63,6 +63,131 @@ static inline int native_legacy_fill_pixels(volatile void *destination,
     }
     return 1;
 }
+
+#ifdef __cplusplus
+struct NativeLegacyRect {
+    uint32_t x, y, width, height;
+
+    bool fits(uint32_t columns,uint32_t rows) const {
+        return width && height && x<=columns && y<=rows &&
+               width<=columns-x && height<=rows-y;
+    }
+    bool covers(uint32_t columns,uint32_t rows) const {
+        return !x && !y && width==columns && height==rows;
+    }
+};
+
+// Like native_legacy_surface_bounds, with the actual row length for the
+// source format and only the bytes through the last visible pixel.
+static inline bool native_legacy_external_bounds(uint32_t width,uint32_t height,uint32_t pixelBytes,
+    uint64_t pitch,uint64_t length) {
+    if(!width || !height || width>16384 || height>16384 || !pixelBytes ||
+       pitch<uint64_t(width)*pixelBytes || pitch>UINT64_MAX/height) return false;
+    return pitch*(height-1)+uint64_t(width)*pixelBytes<=length;
+}
+
+// Same B/G/R ordering as the prior Uke b3a8 scanout. An XR10 code of 384
+// is black and 894 is SDR white. Plane 0 carries the premultiplied RGB for
+// this single layer over black.
+struct NativeLegacyXr10Table {
+    uint8_t channel[1024]{};
+    constexpr NativeLegacyXr10Table() {
+        for (unsigned code=385;code<1024;++code)
+            channel[code]=code>=894?255:(code-383)>>1;
+    }
+};
+static constexpr NativeLegacyXr10Table kNativeLegacyXr10ToSdr;
+static inline uint32_t native_legacy_xr10_to_bgra(uint32_t color) {
+    const auto &channel=kNativeLegacyXr10ToSdr.channel;
+    return 0xff000000u | (uint32_t(channel[(color>>20)&1023])<<16) |
+        (uint32_t(channel[(color>>10)&1023])<<8) | channel[color&1023];
+}
+
+// Keep the three XR10 channels in separate lanes while applying 16 weight
+// units. The largest weighted channel is 16368, so no lane carries into the next.
+static inline uint64_t native_legacy_xr10_lanes(uint32_t color) {
+    return (color&0x3ffu) | (uint64_t(color&0xffc00u)<<6) |
+        (uint64_t(color&0x3ff00000u)<<12);
+}
+
+static inline uint32_t native_legacy_xr10_filtered(uint64_t sum) {
+    const auto &channel=kNativeLegacyXr10ToSdr.channel;
+    sum+=0x000800080008ULL;
+    return 0xff000000u | (uint32_t(channel[(sum>>36)&1023])<<16) |
+        (uint32_t(channel[(sum>>20)&1023])<<8) | channel[(sum>>4)&1023];
+}
+
+// Pixel-center 3:2 bilinear filter. Every group of two output positions lands
+// one quarter and one and three quarters into three input positions.
+// The caller verifies that each source extent is exactly 3/2 of the target.
+static inline void native_legacy_external_xr10_downscale(void *destination,uint64_t destinationStride,
+    NativeLegacyRect target,const void *source,uint64_t sourceStride,NativeLegacyRect region) {
+    for(uint32_t y=0;y<target.height;y+=2) {
+        const auto *top=reinterpret_cast<const uint32_t *>(
+            static_cast<const uint8_t *>(source)+(region.y+y/2*3)*sourceStride)+region.x;
+        const auto *middle=reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(top)+sourceStride);
+        const auto *bottom=reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(middle)+sourceStride);
+        auto *outTop=reinterpret_cast<uint32_t *>(
+            static_cast<uint8_t *>(destination)+(target.y+y)*destinationStride)+target.x;
+        auto *outBottom=reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(outTop)+destinationStride);
+        for(uint32_t x=0,input=0;x<target.width;x+=2,input+=3) {
+            const uint64_t shared=native_legacy_xr10_lanes(middle[input+1]);
+            const uint64_t upper=3*native_legacy_xr10_lanes(top[input+1])+shared;
+            const uint64_t lower=3*native_legacy_xr10_lanes(bottom[input+1])+shared;
+            const auto vertical=[&](const uint32_t *outer,uint32_t index) {
+                return 3*native_legacy_xr10_lanes(outer[index])+native_legacy_xr10_lanes(middle[index]);
+            };
+            outTop[x]=native_legacy_xr10_filtered(3*vertical(top,input)+upper);
+            outTop[x+1]=native_legacy_xr10_filtered(3*vertical(top,input+2)+upper);
+            outBottom[x]=native_legacy_xr10_filtered(3*vertical(bottom,input)+lower);
+            outBottom[x+1]=native_legacy_xr10_filtered(3*vertical(bottom,input+2)+lower);
+        }
+    }
+}
+
+// The source and target rectangles have independent extents. The caller
+// qualifies both against their surfaces before entering the copy.
+// Source columns use the existing GOP nearest-neighbor rule, with the
+// divisions hoisted out of the inner pixel loop.
+template <typename Pixel, typename Decode>
+static inline void native_legacy_external_rectangle(void *destination,uint64_t destinationStride,
+    NativeLegacyRect target,const void *source,uint64_t sourceStride,NativeLegacyRect region,Decode decode) {
+    if (region.width == target.width && region.height == target.height) {
+        for (uint32_t y = 0; y < target.height; ++y) {
+            const auto *in = reinterpret_cast<const Pixel *>(
+                static_cast<const uint8_t *>(source) + sourceStride * (region.y + y)) + region.x;
+            auto *out = reinterpret_cast<uint32_t *>(
+                static_cast<uint8_t *>(destination) + destinationStride * (target.y + y)) + target.x;
+            for (uint32_t x = 0; x < target.width; ++x) out[x] = decode(in[x]);
+        }
+        return;
+    }
+    const uint32_t step=(region.width<<16)/target.width;
+    for(uint32_t y=0;y<target.height;++y) {
+        const uint32_t sourceY=region.y+uint32_t(uint64_t(y)*region.height/target.height);
+        const auto *in=reinterpret_cast<const Pixel *>(
+            static_cast<const uint8_t *>(source)+sourceStride*sourceY)+region.x;
+        auto *out=reinterpret_cast<uint32_t *>(
+            static_cast<uint8_t *>(destination)+destinationStride*(target.y+y))+target.x;
+        uint32_t sourceX=0;
+        for(uint32_t x=0;x<target.width;++x,sourceX+=step)out[x]=decode(in[sourceX>>16]);
+    }
+}
+
+// Only clear the borders. The blit overwrites every pixel inside target.
+static inline void native_legacy_external_black_border(void *pixels, uint64_t stride,
+    uint32_t width, uint32_t height, NativeLegacyRect target) {
+    for (uint32_t y = 0; y < height; ++y) {
+        auto *row = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(pixels) + y * stride);
+        const bool inside = y >= target.y && y - target.y < target.height;
+        const uint32_t left = inside ? target.x : width;
+        const uint32_t right = inside ? target.x + target.width : width;
+        for (uint32_t x = 0; x < left; ++x) row[x] = 0xff000000u;
+        for (uint32_t x = right; x < width; ++x) row[x] = 0xff000000u;
+    }
+}
+#endif
+
 // Observation only: count pixels whose color channels are not all zero and their bounding box, so
 // hardware photographs can tell an empty compositor frame from a display-path loss. out = count, minx,
 // miny, maxx, maxy (min fields are UINT64_MAX and max fields 0 when every pixel is black).

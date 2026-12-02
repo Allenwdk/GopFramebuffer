@@ -10,8 +10,9 @@ import tempfile
 source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'NativeLegacyDisplay.cpp'
 text = source.read_text()
 methods = []
-# The cancellation method ends at its closing brace: it answers differently on macOS inside its own conditional block.
-for start, end, keep in [('    bool gpuWrote(', '    static void fenceFired(', ''),
+# The cancellation method includes a platform conditional and ends at its closing brace.
+for start, end, keep in [('    void clearFenceWait(', '    bool directOn=', ''),
+                         ('    bool gpuWrote(', '    static void fenceFired(', ''),
                          ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
@@ -25,6 +26,7 @@ static uint64_t clockNow=1000000;
 static uint64_t mach_absolute_time() { return clockNow; }
 static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *out) { *out=time; }
 static uint32_t native_legacy_direct[14];
+static uint32_t native_legacy_fence_irq_stats[5];
 static uint64_t native_legacy_swap_timeouts;
 static bool queryKnown;
 static uint32_t querySubmitted,queryRetired,queryReason;
@@ -38,11 +40,31 @@ static bool legacy(uint32_t *submitted,uint32_t *retired) {
 }
 static bool (*queryDetail)(uint32_t *,uint32_t *,uint32_t *)=detail;
 static bool (*queryLegacy)(uint32_t *,uint32_t *)=legacy;
+static bool (*queryScanout)(uint32_t *,uint32_t *,uint32_t *,const uint32_t *)=nullptr;
+static unsigned scanoutQueries;
+static bool scanout(uint32_t *submitted,uint32_t *retired,uint32_t *extra,const uint32_t *target) {
+    if(scanoutQueries++==0)assert(!target);
+    else assert(target && *target==180);
+    return detail(submitted,retired,extra);
+}
+#define native_adreno_scanout_fences_detail (*queryScanout)
 #define native_adreno_fences_detail (*queryDetail)
 #define native_adreno_fences (*queryLegacy)
-enum {GpuTraceDisplayFence=22};
+enum {GpuTraceDisplayFence=22,GpuTraceScanoutReady=72};
+struct NativeGpuScanoutFence {uint64_t faults,suspends;uint32_t fence,ring;uint64_t connection;};
+#define NATIVE_LEGACY_SURFACE_ID 1
+static unsigned exactState,exactReady;
+static unsigned pollExact(const NativeGpuScanoutFence *claim) {
+    assert(claim->fence==200 && claim->ring==0);
+    return exactState;
+}
+static unsigned (*pollScanout)(const NativeGpuScanoutFence *)=pollExact;
+#define native_adreno_poll_scanout_fence (*pollScanout)
 static unsigned lastReason;
-template<class... Args> static void gpuTraceEvent(unsigned,unsigned,uint64_t,unsigned reason,Args...) {lastReason=reason;}
+template<class... Args> static void gpuTraceEvent(unsigned event,unsigned,uint64_t,unsigned reason,Args...) {
+    if(event==GpuTraceScanoutReady){assert(reason==200);++exactReady;}
+    else lastReason=reason;
+}
 struct Timer {
     unsigned delay=0,polls=0;
     void setTimeoutUS(unsigned us) {delay=us;++polls;}
@@ -50,11 +72,15 @@ struct Timer {
 };
 struct Display {
     const OriginalLegacySwapRequest *fenceFor=nullptr,*gpuRequest=nullptr,*validated[8]={};
+    NativeGpuScanoutFence swapFences[8]{};
     uint32_t fenceTarget=0;
     uint64_t fenceSince=0;
     bool fenceCaptured=false,fenceSlow=false,traceGpuComplete=false,gpuRetired=false,transferred=false;
     Timer timer;
     Timer *fenceTimer=&timer;
+    const Timer *fenceIrqLoop=nullptr;
+    bool irqWaiting=false;
+    void setFenceIrqWait(bool waiting) {irqWaiting=waiting;}
     unsigned waits=0,passed=0;
     uint64_t traceId(const OriginalLegacySwapRequest *) {return 1;}
     void stat(unsigned) {}
@@ -85,6 +111,34 @@ int main() {
     query(false,0,0,0);assert(!d.gpuWrote(&a)); // Provider not yet published.
     query(true,0,0);assert(d.gpuWrote(&a)); // A successful empty snapshot is complete.
 
+    // A boost notification is still a pending fence. Retries pass the
+    // initial target even if more work has since been submitted.
+    queryScanout=scanout;
+    query(true,180,178,5);
+    assert(!d.gpuWrote(&a) && lastReason==5 && d.fenceTarget==180);
+    query(true,183,179);
+    assert(!d.gpuWrote(&a) && d.fenceTarget==180);
+    query(true,184,180);
+    assert(d.gpuWrote(&a) && scanoutQueries==3);
+    queryScanout=nullptr;
+
+    {
+        Display exact;
+        exact.validated[0]=&a;
+        exact.swapFences[0]={0,0,200,0,1};
+        query(true,206,195);
+        exactState=1;
+        assert(!exact.gpuWrote(&a) && exact.fenceTarget==200);
+        exactState=2;
+        assert(exact.gpuWrote(&a) && exactReady==1);
+        exactState=1;
+        assert(!exact.gpuWrote(&a));
+        exactState=0; // Recovery invalidated the ring fence.
+        assert(!exact.gpuWrote(&a) && exact.fenceTarget==206 && !exact.swapFences[0].fence);
+        query(true,209,206);
+        assert(exact.gpuWrote(&a) && exactReady==1);
+    }
+
     // Passing 250 ms records the slow wait once, without presenting the frame.
     query(true,120,119);assert(!d.gpuWrote(&a));
     const uint32_t slow=native_legacy_direct[12];
@@ -93,6 +147,10 @@ int main() {
     query(false,0,0,1);clockNow+=250000000;
     assert(!d.gpuWrote(&a) && native_legacy_direct[12]==slow+1 && d.fenceTarget==120);
     query(true,130,120);assert(d.gpuWrote(&a) && d.traceGpuComplete);
+    d.fenceIrqLoop=&d.timer;native_legacy_fence_irq_stats[2]=1;
+    query(true,131,130);assert(!d.gpuWrote(&a) && d.timer.delay==500);
+    query(true,132,131);assert(d.gpuWrote(&a));
+    d.fenceIrqLoop=nullptr;native_legacy_fence_irq_stats[2]=0;
 
     // A new head discards the previous head's target and elapsed time.
     query(true,140,139);assert(!d.gpuWrote(&a));
